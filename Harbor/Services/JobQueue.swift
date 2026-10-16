@@ -9,7 +9,7 @@ struct LogLine: Identifiable, Sendable {
 
 @MainActor @Observable
 final class Job: Identifiable {
-    enum Kind: String, Sendable {
+    enum Kind: String, Codable, Sendable {
         /// A native release build. Exclusive: nothing else runs alongside it.
         case build
         /// An OTA publish. Runs only while no build is running; one per project.
@@ -18,14 +18,14 @@ final class Job: Identifiable {
         case preview
     }
 
-    enum Status: String {
+    enum Status: String, Codable {
         case queued, running, cancelling, succeeded, failed, cancelled
 
         var isActive: Bool { self == .queued || self == .running || self == .cancelling }
         var isRunning: Bool { self == .running || self == .cancelling }
     }
 
-    let id = UUID()
+    let id: UUID
     let project: ProjectRef
     let kind: Kind
     let title: String
@@ -34,19 +34,23 @@ final class Job: Identifiable {
     let extraEnv: [String: String]
 
     var status: Status = .queued
-    let queuedAt = Date()
+    let queuedAt: Date
     var startedAt: Date?
     var endedAt: Date?
     var lines: [LogLine] = []
     var resultData: Data?
     var failure: String?
     var logFile: URL?
+    /// Restored from history: the log is read back from `logFile` on demand.
+    private(set) var isRestored = false
 
     @ObservationIgnored var process: ScriptProcess?
     @ObservationIgnored var environment: JobEnvironment?
     @ObservationIgnored private var logHandle: FileHandle?
 
     init(project: ProjectRef, kind: Kind, title: String, script: String, args: [String], extraEnv: [String: String] = [:]) {
+        self.id = UUID()
+        self.queuedAt = .now
         self.project = project
         self.kind = kind
         self.title = title
@@ -83,8 +87,73 @@ final class Job: Identifiable {
 
     var fullLog: String { lines.map(\.text).joined(separator: "\n") }
 
+    // MARK: History
+
+    /// What survives a relaunch. Secrets never reach it: `extraEnv` isn't
+    /// stored, and the log file is already redacted.
+    struct Record: Codable {
+        var id: UUID
+        var project: ProjectRef
+        var kind: Kind
+        var title: String
+        var script: String
+        var args: [String]
+        var status: Status
+        var queuedAt: Date
+        var startedAt: Date?
+        var endedAt: Date?
+        var resultData: Data?
+        var failure: String?
+        var logFile: URL?
+    }
+
+    var record: Record {
+        Record(id: id, project: project, kind: kind, title: title, script: script, args: args, status: status,
+               queuedAt: queuedAt, startedAt: startedAt, endedAt: endedAt, resultData: resultData,
+               failure: failure, logFile: logFile)
+    }
+
+    init(record r: Record) {
+        id = r.id
+        project = r.project
+        kind = r.kind
+        title = r.title
+        script = r.script
+        args = r.args
+        extraEnv = [:]
+        queuedAt = r.queuedAt
+        startedAt = r.startedAt
+        endedAt = r.endedAt
+        resultData = r.resultData
+        failure = r.failure
+        logFile = r.logFile
+        isRestored = true
+        if r.status.isActive {
+            // Harbor quit while it was queued or running.
+            status = r.status == .queued ? .cancelled : .failed
+            failure = r.status == .queued ? "Harbor quit before it started" : "Harbor quit while it was running"
+            endedAt = endedAt ?? startedAt ?? queuedAt
+        } else {
+            status = r.status
+        }
+    }
+
+    /// Reads a restored job's log back from disk (the last 20,000 lines).
+    func loadLogIfNeeded() {
+        guard isRestored, lines.isEmpty, let logFile else { return }
+        guard let text = try? String(contentsOf: logFile, encoding: .utf8) else {
+            lines = [LogLine(id: 0, stream: .stderr, text: "── The log file is gone: \(logFile.path) ──")]
+            return
+        }
+        lines = text.split(separator: "\n", omittingEmptySubsequences: false).suffix(20_000).enumerated()
+            .map { LogLine(id: $0.offset, stream: .stdout, text: String($0.element)) }
+        if lines.last?.text.isEmpty == true { lines.removeLast() }
+    }
+
+    static var logDirectory = URL.applicationSupportDirectory.appending(path: "Harbor/Logs", directoryHint: .isDirectory)
+
     func openLog() {
-        let dir = URL.applicationSupportDirectory.appending(path: "Harbor/Logs", directoryHint: .isDirectory)
+        let dir = Self.logDirectory
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let stamp = queuedAt.formatted(.iso8601.year().month().day().time(includingFractionalSeconds: false).timeSeparator(.omitted))
         let url = dir.appending(path: "\(stamp)-\(project.name)-\(kind.rawValue).log".replacingOccurrences(of: " ", with: "-"))
@@ -146,6 +215,41 @@ final class JobQueue {
     private(set) var jobs: [Job] = []
     @ObservationIgnored var onFinish: ((Job) -> Void)?
 
+    /// Finished jobs kept in the history file; the oldest are dropped first.
+    static let historyLimit = 200
+    @ObservationIgnored private let historyURL: URL?
+
+    /// `historyURL: nil` keeps the queue in memory only.
+    init(historyURL: URL? = URL.applicationSupportDirectory.appending(path: "Harbor/jobs.json")) {
+        self.historyURL = historyURL
+        loadHistory()
+    }
+
+    private func loadHistory() {
+        guard let historyURL, let data = try? Data(contentsOf: historyURL) else { return }
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        guard let records = try? decoder.decode([Job.Record].self, from: data) else { return }
+        jobs = records.map(Job.init(record:))
+        if records.contains(where: \.status.isActive) { saveHistory() }
+    }
+
+    func saveHistory() {
+        guard let historyURL else { return }
+        let finished = jobs.filter { !$0.status.isActive }
+        let excess = finished.count - Self.historyLimit
+        if excess > 0 {
+            let dropped = Set(finished.prefix(excess).map(\.id))
+            jobs.removeAll { dropped.contains($0.id) }
+        }
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        guard let data = try? encoder.encode(jobs.map(\.record)) else { return }
+        try? FileManager.default.createDirectory(at: historyURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try? data.write(to: historyURL, options: .atomic)
+        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: historyURL.path)
+    }
+
     var activeCount: Int { jobs.filter(\.status.isActive).count }
 
     func job(id: UUID?) -> Job? { id.flatMap { id in jobs.first { $0.id == id } } }
@@ -178,6 +282,27 @@ final class JobQueue {
 
     func clearFinished() {
         jobs.removeAll { !$0.status.isActive }
+        saveHistory()
+    }
+
+    func remove(_ job: Job) {
+        guard !job.status.isActive else { return }
+        jobs.removeAll { $0.id == job.id }
+        saveHistory()
+    }
+
+    /// Cancels everything, e.g. when Harbor quits: queued jobs at once, running
+    /// ones by SIGTERM to their process group.
+    func cancelAll() {
+        for job in jobs where job.status.isActive { cancel(job) }
+    }
+
+    /// Waits up to `timeout` for running jobs to exit after `cancelAll()`.
+    func waitForRunningJobs(timeout: Duration) async {
+        let deadline = ContinuousClock.now + timeout
+        while jobs.contains(where: \.status.isRunning), ContinuousClock.now < deadline {
+            try? await Task.sleep(for: .milliseconds(200))
+        }
     }
 
     /// FIFO. A build needs the machine to itself; an OTA needs no build running
@@ -208,6 +333,8 @@ final class JobQueue {
                 }
             }
         }
+        // Every status change passes through here.
+        saveHistory()
     }
 
     private func start(_ job: Job) {

@@ -59,7 +59,7 @@ final class Project {
 }
 
 /// A Sendable snapshot of the fields services need, so they never hold a model object across awaits.
-struct ProjectRef: Sendable, Hashable {
+struct ProjectRef: Sendable, Hashable, Codable {
     var id: UUID
     var name: String
     var repoPath: String

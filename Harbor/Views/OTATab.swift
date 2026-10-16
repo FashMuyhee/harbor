@@ -159,6 +159,8 @@ struct OTATab: View {
 
             Section {
                 HStack {
+                    Button("Reset", systemImage: "arrow.counterclockwise") { resetForm() }
+                        .help("Clear every option, the changes, Claude's review and the preview")
                     Button("Preview (dry run)", systemImage: "eye") { preview() }.disabled(!isValid)
                     Spacer()
                     if previewJob != nil && !previewIsCurrent {
@@ -168,6 +170,7 @@ struct OTATab: View {
                         .buttonStyle(.borderedProminent)
                         .tint(forceRuntime || skipFingerprint ? .red : nil)
                         .disabled(!canRun)
+                        .opacity(canRun ? 1 : 0.45)
                 }
             } footer: {
                 Text("Before publishing, ota.sh compares Expo's native fingerprint with the store build's (tag v<version>) and blocks updates the installed app can't run.")
@@ -185,6 +188,8 @@ struct OTATab: View {
                         Text("Preview")
                         Spacer()
                         Button("Open in Jobs") { model.showJob(job) }.buttonStyle(.link)
+                        Button("Clear") { clearPreview() }.buttonStyle(.link)
+                            .help("Hide this preview (it stays in Jobs)")
                     }
                 }
             }
@@ -327,6 +332,10 @@ struct OTATab: View {
                     ProgressView().controlSize(.small)
                     Text(aiActivity).font(.caption).foregroundStyle(.secondary)
                     Button("Cancel") { aiTask?.cancel() }.controlSize(.small)
+                } else if context != nil || review != nil || aiError != nil {
+                    Button("Clear", systemImage: "xmark.circle") { clearChanges() }
+                        .controlSize(.small)
+                        .help("Forget the loaded changes and Claude's review")
                 }
             }
 
@@ -342,7 +351,8 @@ struct OTATab: View {
             }
 
             if let review {
-                ClaudeReviewView(review: review) { apply(review) }
+                ClaudeReviewView(review: review, apply: { apply(review) }, askAgain: askAgain,
+                                 dismiss: { self.review = nil })
             }
         } header: {
             Text("Changes")
@@ -395,6 +405,45 @@ struct OTATab: View {
             aiActivity = nil
             aiTask = nil
         }
+    }
+
+    /// Re-reads the changes (main may have moved) and asks for a fresh review.
+    private func askAgain() {
+        context = nil
+        review = nil
+        askClaude()
+    }
+
+    private func clearChanges() {
+        aiTask?.cancel()
+        context = nil
+        contextArgs = []
+        review = nil
+        aiError = nil
+    }
+
+    private func clearPreview() {
+        previewJobID = nil
+        previewArgs = []
+    }
+
+    /// Back to a blank form. A running preview job keeps running in Jobs.
+    private func resetForm() {
+        clearChanges()
+        clearPreview()
+        platform = "all"
+        channel = "preview"
+        source = .main
+        targets = []
+        pickedCommits = []
+        message = ""
+        critical = false
+        rollout = 100
+        cherryPicks = ""
+        forceRuntime = false
+        forceConfirmation = ""
+        skipFingerprint = false
+        showEscapeHatches = false
     }
 
     private func apply(_ review: ClaudeReview) {
@@ -467,6 +516,8 @@ private struct ChangesSummary: View {
 struct ClaudeReviewView: View {
     let review: ClaudeReview
     let apply: () -> Void
+    let askAgain: () -> Void
+    let dismiss: () -> Void
 
     private var riskColor: Color {
         switch review.risk {
@@ -487,8 +538,14 @@ struct ClaudeReviewView: View {
                     .background(riskColor.opacity(0.15), in: .capsule)
                     .foregroundStyle(riskColor)
                 Spacer()
+                Button("Ask Again", systemImage: "arrow.clockwise", action: askAgain)
+                    .help("Re-read the changes and get a fresh review")
                 Button("Apply Suggestions", action: apply)
                     .help("Use Claude's message, critical setting and rollout")
+                Button("Dismiss", systemImage: "xmark", action: dismiss)
+                    .labelStyle(.iconOnly)
+                    .buttonStyle(.borderless)
+                    .help("Hide this review")
             }
             Text(review.summary)
             Text(review.userImpact).foregroundStyle(.secondary)

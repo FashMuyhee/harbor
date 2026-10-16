@@ -405,6 +405,8 @@ struct ReleaseTab: View {
 
             Section {
                 HStack {
+                    Button("Reset", systemImage: "arrow.counterclockwise") { resetForm() }
+                        .help("Back to the default options and clear the preview")
                     Button("Preview (dry run)", systemImage: "eye") { preview() }
                     Spacer()
                     if previewJob != nil && !previewIsCurrent {
@@ -413,6 +415,7 @@ struct ReleaseTab: View {
                     Button("Run Release…", systemImage: "hammer.fill") { confirming = true }
                         .buttonStyle(.borderedProminent)
                         .disabled(!canRun)
+                        .opacity(canRun ? 1 : 0.45)
                 }
             } footer: {
                 Text("The dry run checks the tree, branch, toolchain and keys, and prints every command. Run is enabled once it passes with these exact options. A release only tags vX.Y.Z; a release branch is made later, only if a hotfix needs one.")
@@ -427,6 +430,7 @@ struct ReleaseTab: View {
                         Text("Preview")
                         Spacer()
                         Button("Open in Jobs") { model.showJob(job) }.buttonStyle(.link)
+                        Button("Clear") { previewJobID = nil; previewArgs = [] }.buttonStyle(.link)
                     }
                 }
             }
@@ -451,6 +455,17 @@ struct ReleaseTab: View {
             s += " Submits to \(stores)."
         }
         return s
+    }
+
+    private func resetForm() {
+        pickedChoice = nil
+        exactVersion = ""
+        platform = "all"
+        submit = true
+        track = "internal"
+        push = true
+        previewJobID = nil
+        previewArgs = []
     }
 
     private func preview() {

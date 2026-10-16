@@ -15,6 +15,8 @@ struct ProjectSettingsTab: View {
     @State private var showImporter = false
     @State private var message: String?
     @State private var confirmRemove = false
+    /// A Keychain secret waiting for the user to confirm its removal.
+    @State private var pendingSecretRemoval: Secret?
 
     enum ImportKind { case p8, play }
 
@@ -38,7 +40,7 @@ struct ProjectSettingsTab: View {
                     HStack {
                         Text(hasP8 ? "Stored in Keychain" : "Not set").foregroundStyle(hasP8 ? Color.green : Color.secondary)
                         Button("Import…") { importKind = .p8; showImporter = true }
-                        if hasP8 { Button("Remove", role: .destructive) { remove(.ascPrivateKey) } }
+                        if hasP8 { Button("Remove…", role: .destructive) { pendingSecretRemoval = .ascPrivateKey } }
                     }
                 }
                 HStack {
@@ -56,7 +58,7 @@ struct ProjectSettingsTab: View {
                     HStack {
                         Text(playEmail ?? "Not set").foregroundStyle(playEmail == nil ? Color.secondary : Color.green).lineLimit(1)
                         Button("Import JSON…") { importKind = .play; showImporter = true }
-                        if playEmail != nil { Button("Remove", role: .destructive) { remove(.playServiceAccount) } }
+                        if playEmail != nil { Button("Remove…", role: .destructive) { pendingSecretRemoval = .playServiceAccount } }
                     }
                 }
             } header: {
@@ -82,8 +84,20 @@ struct ProjectSettingsTab: View {
                       allowedContentTypes: importKind == .play ? [.json] : [.data, .item]) { result in
             handleImport(result)
         }
-        .confirmationDialog("Remove \(project.name) from Harbor?", isPresented: $confirmRemove) {
-            Button("Remove", role: .destructive) { model.removeProject(project) }
+        .alert("Remove \(project.name) from Harbor?", isPresented: $confirmRemove) {
+            Button("Remove Project", role: .destructive) { model.removeProject(project) }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Its App Store Connect and Google Play keys are deleted from the Keychain. The repo at \(project.displayPath) isn't touched, and you can add it again later.")
+        }
+        .alert(pendingSecretRemoval == .ascPrivateKey ? "Remove the App Store Connect key?" : "Remove the Play service account?",
+               isPresented: Binding(get: { pendingSecretRemoval != nil }, set: { if !$0 { pendingSecretRemoval = nil } })) {
+            Button("Remove", role: .destructive) {
+                if let secret = pendingSecretRemoval { remove(secret) }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("It's deleted from the Keychain. Store data and submits for \(project.name) stop working until you import it again.")
         }
     }
 
@@ -226,6 +240,7 @@ struct SettingsView: View {
     @State private var checkingClaude = false
     @State private var expoToken = ""
     @State private var hasToken = false
+    @State private var confirmTokenRemoval = false
     @State private var shellOutput = ""
     @State private var checking = false
 
@@ -236,10 +251,7 @@ struct SettingsView: View {
                 HStack {
                     Spacer()
                     if hasToken {
-                        Button("Remove", role: .destructive) {
-                            Keychain.delete(Secret.expoTokenAccount)
-                            hasToken = false
-                        }
+                        Button("Remove…", role: .destructive) { confirmTokenRemoval = true }
                     }
                     Button("Save") {
                         try? Keychain.write(Data(expoToken.utf8), account: Secret.expoTokenAccount)
@@ -322,6 +334,15 @@ struct SettingsView: View {
         .formStyle(.grouped)
         .frame(width: 560)
         .onAppear { hasToken = Secret.expoToken != nil }
+        .alert("Remove the Expo token?", isPresented: $confirmTokenRemoval) {
+            Button("Remove", role: .destructive) {
+                Keychain.delete(Secret.expoTokenAccount)
+                hasToken = false
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Jobs then use the eas-cli login on this Mac, if there is one.")
+        }
     }
 
     private func checkClaude() {

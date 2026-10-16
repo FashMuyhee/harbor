@@ -1,8 +1,10 @@
+import AppKit
 import SwiftData
 import SwiftUI
 
 @main
 struct HarborApp: App {
+    @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     @State private var model: AppModel
 
     init() {
@@ -20,6 +22,7 @@ struct HarborApp: App {
             RootView()
                 .environment(model)
                 .frame(minWidth: 980, minHeight: 620)
+                .onAppear { appDelegate.model = model }
         }
         .modelContainer(model.container)
         .commands {
@@ -33,5 +36,31 @@ struct HarborApp: App {
             SettingsView()
                 .environment(model)
         }
+    }
+}
+
+/// Asks before quitting with jobs in flight, then stops them: scripts run in
+/// their own process group, so they'd otherwise keep going without Harbor.
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    var model: AppModel?
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard let jobs = model?.jobs, jobs.activeCount > 0 else { return .terminateNow }
+        let running = jobs.jobs.filter(\.status.isActive)
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = running.count == 1 ? "Cancel “\(running[0].title)” and quit?" : "Cancel \(running.count) jobs and quit?"
+        alert.informativeText = running.contains { $0.kind == .build }
+            ? "A release stopped mid-way keeps its version tag; run it again or rebuild from the tag."
+            : "Running scripts are stopped the same way as Cancel."
+        alert.addButton(withTitle: "Cancel Jobs and Quit")
+        alert.addButton(withTitle: "Keep Running")
+        guard alert.runModal() == .alertFirstButtonReturn else { return .terminateCancel }
+        jobs.cancelAll()
+        Task {
+            await jobs.waitForRunningJobs(timeout: .seconds(12))
+            sender.reply(toApplicationShouldTerminate: true)
+        }
+        return .terminateLater
     }
 }

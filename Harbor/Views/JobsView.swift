@@ -10,6 +10,13 @@ struct JobsView: View {
             List(selection: $model.selectedJobID) {
                 ForEach(model.jobs.jobs.reversed()) { job in
                     JobRow(job: job).tag(job.id)
+                        .contextMenu {
+                            if job.status.isActive {
+                                Button("Cancel", role: .destructive) { model.jobs.cancel(job) }
+                            } else {
+                                Button("Remove from History") { model.jobs.remove(job) }
+                            }
+                        }
                 }
             }
             .frame(minWidth: 260, idealWidth: 300, maxWidth: 420)
@@ -28,11 +35,15 @@ struct JobsView: View {
             }
             .frame(minWidth: 480, maxWidth: .infinity, maxHeight: .infinity)
         }
+        .onDeleteCommand {
+            if let job = model.jobs.job(id: model.selectedJobID) { model.jobs.remove(job) }
+        }
         .navigationTitle("Jobs")
         .toolbar {
             ToolbarItem {
                 Button("Clear Finished", systemImage: "trash") { model.jobs.clearFinished() }
                     .disabled(model.jobs.jobs.allSatisfy(\.status.isActive))
+                    .help("Remove finished jobs from the history (their log files stay on disk)")
             }
         }
     }
@@ -98,7 +109,9 @@ struct JobDetailView: View {
                 HStack(spacing: 16) {
                     Text(job.project.name)
                     Text(job.status.rawValue.capitalized)
-                    if let started = job.startedAt { Text("Started \(started.formatted(date: .omitted, time: .standard))") }
+                    if let started = job.startedAt {
+                        Text("Started \(started.formatted(Calendar.current.isDateInToday(started) ? .dateTime.hour().minute().second() : .dateTime.month().day().hour().minute()))")
+                    }
                     TimelineView(.periodic(from: .now, by: 1)) { _ in
                         Text(job.duration.map(Fmt.duration) ?? "")
                     }
@@ -121,6 +134,7 @@ struct JobDetailView: View {
             Divider()
             LogView(job: job)
         }
+        .task(id: job.id) { job.loadLogIfNeeded() }
     }
 }
 
