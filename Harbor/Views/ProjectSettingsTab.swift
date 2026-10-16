@@ -213,6 +213,7 @@ struct AddProjectSheet: View {
                               androidPackage: detected.androidPackage, ascAppID: detected.ascAppID,
                               supportsIOS: detected.ios, supportsAndroid: detected.android,
                               policyKey: detected.slug.isEmpty ? "" : "update_policy_\(detected.slug.replacingOccurrences(of: "-", with: "_"))")
+        project.iconPath = detected.iconPath
         model.addProject(project)
         dismiss()
     }

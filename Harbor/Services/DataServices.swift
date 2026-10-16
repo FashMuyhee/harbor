@@ -138,6 +138,7 @@ struct DetectedProject: Sendable {
     var androidPackage = ""
     var ascAppID = ""
     var slug = ""
+    var iconPath = ""
     var ios = true
     var android = true
     var warnings: [String] = []
@@ -159,6 +160,8 @@ enum ProjectDetector {
                 result.slug = json["slug"] as? String ?? ""
                 result.iosBundleID = (json["ios"] as? [String: Any])?["bundleIdentifier"] as? String ?? ""
                 result.androidPackage = (json["android"] as? [String: Any])?["package"] as? String ?? ""
+                let icon = (json["ios"] as? [String: Any])?["icon"] as? String ?? json["icon"] as? String ?? ""
+                result.iconPath = icon.hasPrefix("./") ? String(icon.dropFirst(2)) : icon
                 if let platforms = json["platforms"] as? [String] {
                     result.ios = platforms.contains("ios")
                     result.android = platforms.contains("android")

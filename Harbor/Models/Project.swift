@@ -17,6 +17,8 @@ final class Project {
     var policyKey: String
     var sortIndex: Int
     var createdAt: Date
+    /// App icon relative to the repo (from `expo config`: ios.icon ?? icon).
+    var iconPath: String = ""
 
     var statusJSON: Data?
     var statusFetchedAt: Date?
@@ -40,6 +42,13 @@ final class Project {
     }
 
     var repoURL: URL { URL(fileURLWithPath: repoPath, isDirectory: true) }
+
+    var iconURL: URL? {
+        let candidates = (iconPath.isEmpty ? [] : [iconPath]) + ["assets/icon.png", "assets/images/icon.png", "assets/icon-light.png"]
+        return candidates.lazy
+            .map { self.repoURL.appending(path: $0) }
+            .first { FileManager.default.fileExists(atPath: $0.path) }
+    }
     var displayPath: String { (repoPath as NSString).abbreviatingWithTildeInPath }
 
     func hasScript(_ name: String) -> Bool {

@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 
 struct ProjectDetailView: View {
@@ -7,21 +8,33 @@ struct ProjectDetailView: View {
     enum Tab: String, CaseIterable, Identifiable {
         case status = "Status", release = "Release", ota = "OTA", settings = "Settings"
         var id: String { rawValue }
+        var systemImage: String {
+            switch self {
+            case .status: "gauge.with.dots.needle.33percent"
+            case .release: "shippingbox"
+            case .ota: "bolt"
+            case .settings: "gearshape"
+            }
+        }
     }
 
     @State private var tab: Tab = .status
 
     var body: some View {
-        Group {
-            switch tab {
-            case .status: StatusTab(project: project)
-            case .release: ReleaseTab(project: project)
-            case .ota: OTATab(project: project)
-            case .settings: ProjectSettingsTab(project: project)
+        VStack(spacing: 0) {
+            ProjectHeader(project: project)
+            Divider()
+            Group {
+                switch tab {
+                case .status: StatusTab(project: project)
+                case .release: ReleaseTab(project: project)
+                case .ota: OTATab(project: project)
+                case .settings: ProjectSettingsTab(project: project)
+                }
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .navigationTitle(project.name)
-        .navigationSubtitle(project.displayPath)
         .toolbar {
             ToolbarItem(placement: .principal) {
                 Picker("Section", selection: $tab) {
@@ -33,8 +46,40 @@ struct ProjectDetailView: View {
             ToolbarItem {
                 Button("Refresh", systemImage: "arrow.clockwise") { Task { await model.refresh(project) } }
                     .disabled(model.isRefreshing(project.id))
+                    .help("Refresh status and store data")
             }
         }
+    }
+}
+
+struct ProjectHeader: View {
+    @Environment(AppModel.self) private var model
+    let project: Project
+
+    var body: some View {
+        HStack(spacing: 16) {
+            ProjectIconView(project: project, size: 64)
+            VStack(alignment: .leading, spacing: 5) {
+                HStack(spacing: 8) {
+                    Text(project.name).font(.title.weight(.bold))
+                    if model.isRefreshing(project.id) { ProgressView().controlSize(.small) }
+                }
+                HStack(spacing: 8) {
+                    PlatformBadges(ios: project.supportsIOS, android: project.supportsAndroid)
+                    if !project.iosBundleID.isEmpty {
+                        Text(project.iosBundleID).font(.caption.monospaced()).foregroundStyle(.secondary).textSelection(.enabled)
+                    }
+                }
+                Text(project.displayPath).font(.caption).foregroundStyle(.tertiary)
+            }
+            Spacer()
+            Button("Show in Finder", systemImage: "folder") { NSWorkspace.shared.open(project.repoURL) }
+                .labelStyle(.iconOnly)
+                .buttonStyle(.bordered)
+                .help("Show the repo in Finder")
+        }
+        .padding(.horizontal, 24)
+        .padding(.vertical, 18)
     }
 }
 
@@ -46,102 +91,191 @@ struct StatusTab: View {
 
     var body: some View {
         let report = model.status.reports[project.id]
-        let store = model.store.snapshots[project.id]
-        Form {
-            if let error = model.status.errors[project.id] {
-                Label(error, systemImage: "exclamationmark.triangle").foregroundStyle(.orange)
-            }
-
-            Section("Local") {
-                LabeledContent("Version", value: report?.local.summary ?? "—")
-                if let git = report?.git {
-                    LabeledContent("Branch", value: "\(git.branch) @ \(Fmt.shortSHA(git.head))\(git.dirty ? " · uncommitted changes" : "")")
+        let store = model.store.snapshots[project.id] ?? StoreSnapshot()
+        ScrollView {
+            VStack(alignment: .leading, spacing: 18) {
+                if let error = model.status.errors[project.id] {
+                    Label(error, systemImage: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.orange)
+                        .padding(12)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(.orange.opacity(0.1), in: .rect(cornerRadius: 10))
                 }
-                LabeledContent("Status fetched", value: Fmt.relative(project.statusFetchedAt))
-            }
 
-            Section("Stores") {
-                if project.supportsIOS {
-                    LabeledContent("App Store") { IOSStoreSummary(store: store) }
-                    if let builds = store?.ios?.builds, !builds.isEmpty {
-                        LabeledContent("Latest uploads") {
-                            VStack(alignment: .trailing, spacing: 2) {
-                                ForEach(builds.prefix(3)) { b in
-                                    Text("\(b.version ?? "?") (\(b.buildNumber)) · \(Fmt.state(b.processingState)) · \(Fmt.relative(Fmt.date(b.uploadedDate)))")
-                                        .font(.caption)
-                                }
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 180), spacing: 12)], spacing: 12) {
+                    VersionTile(title: "Local", value: report?.local.version ?? "—",
+                                detail: "iOS \(report?.local.iosBuildNumber ?? "?") · Android \(report?.local.androidVersionCode.map(String.init) ?? "?")")
+                    if project.supportsIOS {
+                        let t = store.iosTile
+                        VersionTile(title: "App Store", value: t.value, detail: t.detail, health: t.health)
+                    }
+                    if project.supportsAndroid {
+                        let t = store.playTile
+                        VersionTile(title: "Google Play", value: t.value, detail: t.detail, health: t.health)
+                    }
+                    let ota = report?.lastOTA
+                    VersionTile(title: "Last OTA", value: ota.map { $0.label ?? $0.runtimeVersion } ?? "—",
+                                detail: ota.map { "\($0.branch) · \($0.ageText)" } ?? "No updates yet", health: ota == nil ? .idle : .live)
+                }
+
+                HStack(alignment: .top, spacing: 18) {
+                    VStack(spacing: 18) {
+                        storesCard(store)
+                        if let report { releasesCard(report) }
+                    }
+                    VStack(spacing: 18) {
+                        if let report {
+                            gitCard(report)
+                            buildsCard(report)
+                        }
+                    }
+                }
+
+                if let report { updatesCard(report) }
+                if report == nil && model.status.loading.contains(project.id) {
+                    ProgressView("Running status.sh…").frame(maxWidth: .infinity)
+                }
+            }
+            .padding(24)
+        }
+    }
+
+    private func storesCard(_ store: StoreSnapshot) -> some View {
+        Card("Stores", systemImage: "storefront") {
+            if project.supportsIOS {
+                InfoRow(title: "App Store") {
+                    VStack(alignment: .trailing, spacing: 2) {
+                        if let ios = store.ios {
+                            Text(ios.live.map { "\($0.versionString) · \(Fmt.state($0.state))" } ?? "Not on sale")
+                            if let pending = ios.pending {
+                                Text("\(pending.versionString) · \(Fmt.state(pending.state))").font(.caption).foregroundStyle(.orange)
+                            }
+                        }
+                        if let error = store.iosError { Text(error).font(.caption).foregroundStyle(.orange) }
+                    }
+                }
+                if let builds = store.ios?.builds, !builds.isEmpty {
+                    InfoRow(title: "TestFlight") {
+                        VStack(alignment: .trailing, spacing: 2) {
+                            ForEach(builds.prefix(3)) { b in
+                                Text("\(b.version ?? "?") (\(b.buildNumber)) · \(Fmt.state(b.processingState)) · \(Fmt.relative(Fmt.date(b.uploadedDate)))")
+                                    .font(.caption)
                             }
                         }
                     }
                 }
-                if project.supportsAndroid {
-                    LabeledContent("Google Play") { PlayStoreSummary(store: store) }
-                }
-                LabeledContent("Store data fetched", value: Fmt.relative(store?.fetchedAt))
             }
-
-            if let report {
-                Section("Releases") {
-                    if report.git.releaseBranches.isEmpty && report.git.tags.isEmpty {
-                        Text("No vX.Y.Z tags or release/* branches yet.").foregroundStyle(.secondary)
-                    }
-                    ForEach(report.git.releaseBranches) { rb in
-                        LabeledContent(rb.branch) {
-                            Text([rb.local == nil ? nil : "local", rb.remote == nil ? nil : "origin"].compactMap(\.self).joined(separator: " + ")
-                                 + " · " + Fmt.relative(Fmt.date(rb.date)))
+            if project.supportsAndroid {
+                InfoRow(title: "Google Play") {
+                    VStack(alignment: .trailing, spacing: 2) {
+                        ForEach((store.play ?? []).filter { $0.live != nil }) { track in
+                            Text("\(track.track): \(track.live?.summary ?? "—")")
+                                .font(track.track == "production" ? .callout : .caption)
                         }
-                    }
-                    if !report.git.tags.isEmpty {
-                        LabeledContent("Tags", value: report.git.tags.map(\.tag).joined(separator: ", "))
+                        if let play = store.play, play.allSatisfy({ $0.live == nil }) {
+                            Text("No releases").foregroundStyle(.secondary)
+                        }
+                        if let error = store.playError { Text(error).font(.caption).foregroundStyle(.orange) }
                     }
                 }
+            }
+            InfoRow("Fetched", Fmt.relative(store.fetchedAt)).foregroundStyle(.tertiary)
+        }
+    }
 
-                Section("EAS builds") {
-                    if let error = report.eas?.builds.errorMessage {
-                        Text(error).foregroundStyle(.orange).font(.caption)
-                    }
-                    ForEach(report.builds) { b in
-                        LabeledContent {
-                            Text("\(Fmt.state(b.status)) · \(Fmt.relative(Fmt.date(b.createdAt)))")
-                        } label: {
-                            Text("\(b.platform) \(b.appVersion ?? "?") (\(b.buildNumber ?? "?"))")
-                            Text("\(b.profile ?? "—") · \(b.channel ?? "—")")
-                        }
-                    }
-                }
+    private func gitCard(_ report: StatusReport) -> some View {
+        Card("Repository", systemImage: "arrow.triangle.branch") {
+            InfoRow("Branch", report.git.branch)
+            InfoRow("HEAD", Fmt.shortSHA(report.git.head))
+            InfoRow(title: "Working tree") {
+                Label(report.git.dirty ? "Uncommitted changes" : "Clean",
+                      systemImage: report.git.dirty ? "exclamationmark.circle.fill" : "checkmark.circle.fill")
+                    .foregroundStyle(report.git.dirty ? .orange : .green)
+            }
+            InfoRow("Status fetched", Fmt.relative(project.statusFetchedAt))
+        }
+    }
 
-                Section("OTA updates") {
-                    if let error = report.eas?.updates.errorMessage {
-                        Text(error).foregroundStyle(.orange).font(.caption)
-                    }
-                    ForEach(report.channels) { channel in
-                        DisclosureGroup {
-                            ForEach(channel.runtimes) { runtime in
-                                VStack(alignment: .leading, spacing: 4) {
-                                    Text("Runtime \(runtime.runtimeVersion)").font(.caption.weight(.semibold))
-                                    ForEach(runtime.updates) { u in
-                                        HStack(alignment: .firstTextBaseline) {
-                                            Text(u.title).lineLimit(1)
-                                            Spacer()
-                                            Text("\(u.platforms.joined(separator: "+")) · \(u.ageText)")
-                                                .font(.caption).foregroundStyle(.secondary)
-                                        }
-                                    }
-                                }
-                                .padding(.vertical, 2)
-                            }
-                        } label: {
-                            LabeledContent(channel.channel) {
-                                Text(channel.latest.map { "\($0.title) · \($0.ageText)" } ?? "—").lineLimit(1)
-                            }
-                        }
-                    }
+    private func releasesCard(_ report: StatusReport) -> some View {
+        Card("Releases", systemImage: "tag") {
+            if report.git.releaseBranches.isEmpty && report.git.tags.isEmpty {
+                Text("No vX.Y.Z tags or release/* branches yet. They're created by the first release.")
+                    .font(.callout).foregroundStyle(.secondary)
+            }
+            ForEach(report.git.releaseBranches) { rb in
+                InfoRow(title: rb.branch) {
+                    Text([rb.local == nil ? nil : "local", rb.remote == nil ? nil : "origin"].compactMap(\.self).joined(separator: " + ")
+                         + " · " + Fmt.relative(Fmt.date(rb.date)))
+                        .foregroundStyle(.secondary)
                 }
-            } else if model.status.loading.contains(project.id) {
-                ProgressView("Running status.sh…")
+            }
+            if !report.git.tags.isEmpty {
+                InfoRow("Tags", report.git.tags.map(\.tag).joined(separator: ", "))
             }
         }
-        .formStyle(.grouped)
+    }
+
+    private func buildsCard(_ report: StatusReport) -> some View {
+        Card("EAS builds", systemImage: "hammer") {
+            if let error = report.eas?.builds.errorMessage {
+                Text(error).foregroundStyle(.orange).font(.caption)
+            }
+            ForEach(report.builds.prefix(5)) { b in
+                HStack(spacing: 10) {
+                    Image(systemName: b.platform == "ios" ? "apple.logo" : "smartphone")
+                        .frame(width: 16).foregroundStyle(.secondary)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("\(b.appVersion ?? "?") (\(b.buildNumber ?? "?"))").monospacedDigit()
+                        Text("\(b.profile ?? "—") · \(b.channel ?? "—")").font(.caption).foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    VStack(alignment: .trailing, spacing: 1) {
+                        HStack(spacing: 5) {
+                            StatusDot(health: b.status == "FINISHED" ? .live : b.status == "ERRORED" ? .problem : .pending)
+                            Text(Fmt.state(b.status))
+                        }
+                        Text(Fmt.relative(Fmt.date(b.createdAt))).font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+                .font(.callout)
+            }
+        }
+    }
+
+    private func updatesCard(_ report: StatusReport) -> some View {
+        Card("OTA updates", systemImage: "bolt") {
+            if let error = report.eas?.updates.errorMessage {
+                Text(error).foregroundStyle(.orange).font(.caption)
+            }
+            ForEach(report.channels) { channel in
+                DisclosureGroup {
+                    VStack(alignment: .leading, spacing: 10) {
+                        ForEach(channel.runtimes) { runtime in
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text("Runtime \(runtime.runtimeVersion)").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                                ForEach(runtime.updates) { u in
+                                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                                        Text(u.title).lineLimit(1)
+                                        Spacer()
+                                        Text(u.platforms.joined(separator: " + ")).font(.caption).foregroundStyle(.secondary)
+                                        Text(u.ageText).font(.caption).foregroundStyle(.tertiary).frame(minWidth: 80, alignment: .trailing)
+                                    }
+                                    .font(.callout)
+                                }
+                            }
+                        }
+                    }
+                    .padding(.top, 6)
+                } label: {
+                    HStack {
+                        Text(channel.channel).font(.callout.weight(.semibold))
+                        Spacer()
+                        Text(channel.latest.map { "\($0.title) · \($0.ageText)" } ?? "—")
+                            .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                    }
+                }
+            }
+        }
     }
 }
 

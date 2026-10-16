@@ -23,6 +23,7 @@ final class AppModel {
             status.warm(project)
             store.warm(project)
         }
+        backfillIcons()
         jobs.onFinish = { [weak self] job in
             guard let self, job.kind != .preview else { return }
             Task { await self.status.refresh(job.project) }
@@ -30,6 +31,20 @@ final class AppModel {
     }
 
     var context: ModelContext { container.mainContext }
+
+    /// Projects added before icons were detected get theirs from `expo config`.
+    private func backfillIcons() {
+        for project in allProjects() where project.iconPath.isEmpty {
+            let id = project.id, path = project.repoPath
+            Task {
+                let detected = await ProjectDetector.detect(repoPath: path)
+                if !detected.iconPath.isEmpty, let project = self.project(id) {
+                    project.iconPath = detected.iconPath
+                    try? self.context.save()
+                }
+            }
+        }
+    }
 
     func allProjects() -> [Project] {
         (try? container.mainContext.fetch(FetchDescriptor<Project>(sortBy: [SortDescriptor(\.sortIndex), SortDescriptor(\.createdAt)])))
