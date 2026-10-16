@@ -116,7 +116,7 @@ Verified: `status.sh` JSON is valid, including the error path (`EAS_BIN=false`);
 - **Verified end to end (2026-10-16):** the CLI is installed via npm under fnm (`claude` 2.1.301), signed in, and its account default model is `claude-opus-5-5`. A shell review of force-publishing main → 2.1.0 (74 KB prompt) came back in ~25 s with `structured_output` holding all 10 schema keys. In Harbor (release/2.1.0 + force runtime, using a temporary local branch since deleted), the context loaded, the review rendered, and it flagged the `teleops-store-update` native module plus subtler risks (`StoreUpdateHost` at the root, SecureStore's sync API, the SQLCipher probe). "Apply Suggestions" wasn't clicked in the UI test.
 - **Live store state (2026-10-16, via Harbor with the user's ASC key):** App Store **2.1.1 Ready for sale**, TestFlight 2.1.1 (64) Valid; Play production 2.1.1 (58). → Bootstrap tag **`v2.1.1`** at the commit those builds came from (2.1.1 bump `d1f4d65` is the likely candidate; confirm), plus `release/2.1.1`.
 
-### Branching model: promote, tag-only releases, lazy hotfix branches (2026-10-16) 🟡 sandbox-tested, committed locally, NOT pushed
+### Branching model: promote, tag-only releases, lazy hotfix branches (2026-10-16) ✅ pushed
 - `release.sh`: `--bump none` releases app.version.json as is (no bump commit; tags HEAD). No `release/X.Y.Z` branch anymore; pushes `HEAD:main` + the tag atomically. Refuses a version that's not above the newest `v*` tag. Dry-run on the real repo: "releasing 2.1.2 as is (iOS 65, Android 61; no bump)", fingerprint `9a80008e010d`.
 - `lib/harbor-common.sh`: `resolve_release_ref` falls back to tag `v<v>` (`RR_FROM_TAG=1`); `NATIVE_RE` moved here.
 - `ota.sh`: `--targets` from a tag publishes the tag detached (nothing pushed); with `--cherry-pick` it creates `release/<v>` from the tag, cherry-picks, pushes (branch deleted again on conflict). `--current` on a never-released version says so; a fingerprint mismatch on `--current` prints the hotfix command.
@@ -161,7 +161,7 @@ Found and fixed: the Finder-launch PATH has no `npx`/`eas`, because fnm only liv
 | `eas-cli` | ❌ not installed globally; `npx -y eas-cli@latest` works (v25.0.0) and is logged in as `fashmuyhee` (also Admin on `soft-structures`, which owns both apps) |
 | Android SDK | at `~/Library/Android/sdk`, but **`ANDROID_HOME` unset** in `zsh -lc` |
 | Node in login shell | `zsh -lc` resolves `/opt/homebrew/bin/node`; the user's terminal uses **fnm** (initialised in `.zshrc`, which `-l` doesn't read). Matters for spec 5.3. |
-| teleops git | no `v*` tags, no `release/*` branches yet; `dev` = `main` = `origin/*` at `a865e08` |
+| teleops git | **Pushed 2026-10-16 (user-approved):** `main` = `dev` = `origin/*` at `d666a2e`; `chore/expo-sdk-58-stable` and `chore/harbor-release-config` on origin; tag **`v2.1.1` at `d1f4d65`** (annotated, no fingerprint line: legacy commit, ota.sh computes it from the tag). The 2.1.1 builds were local (not in EAS); TestFlight 2.1.1 (64) was uploaded Oct 14, before the native store-update commit `3bd6367` (Oct 16), so `d1f4d65` matches its native code. Local checkout is still on `chore/harbor-release-config` (clean); release.sh needs `main` checked out. No `release/*` branches. |
 | luckygrid working copy | on `sdk-update`, with uncommitted `package.json`/`package-lock.json` changes (not ours) and an untracked, not-gitignored `lucky-grid-production.aab` at the root. Don't touch it. |
 
 ---
@@ -170,11 +170,9 @@ Found and fixed: the Finder-launch PATH has no `npx`/`eas`, because fnm only liv
 
 | # | Question | Recommendation |
 |---|---|---|
-| — | Push `chore/expo-sdk-58-stable` + `chore/harbor-release-config` and fast-forward `main` (and `dev`) to the branch tip? | Yes, but get explicit approval. Then release 2.1.2 as is. |
 | A | Install `eas-cli` globally, or add it as a devDependency? | devDependency (pinned, CI-friendly); scripts already fall back to npx |
 | B | PATH for Harbor's login shell | Move `fnm env` + `export ANDROID_HOME=~/Library/Android/sdk` into `~/.zprofile` |
 | C | The spec's `staging` channel | Reuse the existing **`preview`** profile/channel |
-| E | Bootstrap tag `v2.1.1` (no branch needed now) | Live is 2.1.1 on both stores; tag the commit those builds came from (2.1.1 bump `d1f4d65` likely; confirm). Lets hotfixes reach 2.1.1 users until 2.1.2 ships. |
 | G | Policy storage | One dedicated Firebase project for both apps; the apps read Remote Config via the **REST fetch** endpoint from JS (no native dep, no rebuild); Harbor writes it with a service-account RS256 JWT (the same signer it needs for Play) |
 | H | Critical OTA: boolean `otaCritical` (spec) vs counter | Adopt luckygrid's **`otaCriticalIndex` counter** for both apps (a device that skipped a critical update still treats later ones as critical). Phase 2 shipped the boolean per spec; switching is a small change |
 | I | teleops' existing `UpdateGate` blocks on **every** OTA; the spec wants blocking only for critical | Confirm this behaviour change |
