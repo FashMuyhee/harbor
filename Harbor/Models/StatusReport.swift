@@ -30,6 +30,19 @@ struct StatusReport: Decodable, Sendable {
         var dirty: Bool
         var tags: [Tag]
         var releaseBranches: [ReleaseBranch]
+
+        /// Versions that went to the stores, newest first: every release is
+        /// tagged vX.Y.Z; release/X.Y.Z only exists once a hotfix needed one.
+        var releasedVersions: [String] {
+            Array(Set(tags.map(\.version) + releaseBranches.map(\.version)))
+                .compactMap { v in SemVer(v).map { (v, $0) } }
+                .sorted { $0.1 > $1.1 }
+                .map(\.0)
+        }
+
+        func isReleased(_ version: String) -> Bool {
+            tags.contains { $0.version == version }
+        }
     }
 
     struct Tag: Decodable, Sendable, Hashable {
@@ -157,10 +170,57 @@ struct ReleaseResult: Decodable, Sendable {
     var iosBuildNumber: String?
     var androidVersionCode: Int?
     var tag: String?
-    var releaseBranch: String?
+    /// false when the version in app.version.json was released as is (`--bump none`).
+    var bumped: Bool?
     var pushed: Bool?
     var preflightProblems: [String]?
     var artifacts: [String: String?]?
     var submit: [String: String]?
     var durationSec: Int?
+}
+
+/// The `RESULT_JSON` line printed by `scripts/ota.sh`.
+struct OTAResult: Decodable, Sendable {
+    var ok: Bool
+    var error: String?
+    var updates: [Update]
+    var preflightProblems: [String]?
+
+    struct Update: Decodable, Sendable {
+        var target: String
+        var runtimeVersion: String
+        var label: String?
+        var status: String
+        /// match, mismatch, skipped or unchecked.
+        var fingerprint: String?
+    }
+
+    /// The runtime main couldn't be published to because it has native changes.
+    var blockedCurrentRuntime: String? {
+        updates.first { $0.target == "current" && $0.fingerprint == "mismatch" }?.runtimeVersion
+    }
+}
+
+/// The `RESULT_JSON` line printed by `scripts/promote.sh`.
+struct PromoteResult: Decodable, Sendable {
+    var ok: Bool
+    var error: String?
+    var dryRun: Bool
+    var from: String
+    var to: String
+    var fastForward: Bool
+    var pushed: Bool
+    var lastRelease: String?
+    var commits: [Commit]
+    var nativeFiles: [String]
+    var nativeSinceRelease: [String]
+    var conflicts: [String]
+
+    struct Commit: Decodable, Sendable, Identifiable {
+        var sha: String
+        var subject: String
+        var author: String
+        var date: String
+        var id: String { sha }
+    }
 }

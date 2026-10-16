@@ -5,10 +5,13 @@ struct OTATab: View {
     @AppStorage(ClaudeCLI.modelKey) private var claudeModel = ""
     let project: Project
 
+    enum Source: Hashable { case main, hotfix }
+
     @State private var platform = "all"
     @State private var channel = "preview"
-    @State private var useCurrent = false
+    @State private var source: Source = .main
     @State private var targets: Set<String> = []
+    @State private var pickedCommits: Set<String> = []
     @State private var message = ""
     @State private var critical = false
     @State private var rollout = 100.0
@@ -30,18 +33,35 @@ struct OTATab: View {
     @State private var aiError: String?
 
     private var versions: [String] {
-        Array((model.status.reports[project.id]?.git.releaseBranches ?? []).map(\.version).prefix(4))
+        Array((model.status.reports[project.id]?.git.releasedVersions ?? []).prefix(4))
+    }
+
+    /// Main publishes origin/main to its own runtime; a hotfix (or force runtime)
+    /// publishes to the selected released versions.
+    private var useCurrent: Bool { source == .main && !forceRuntime }
+    private var canCherryPick: Bool { source == .hotfix && !forceRuntime }
+
+    /// Picked commits oldest first (the order they apply in), then typed ones.
+    private var cherryPickSHAs: [String] {
+        guard canCherryPick else { return [] }
+        let picked = candidates.reversed().map(\.sha).filter(pickedCommits.contains)
+        let typed = cherryPicks.split(whereSeparator: { $0 == "," || $0.isWhitespace }).map(String.init)
+        return picked + typed.filter { t in !picked.contains { $0.hasPrefix(t) } }
     }
 
     /// Which builds and where from: shared by ota.sh and ota-context.sh.
     private var sourceArgs: [String] {
-        var a: [String] = useCurrent && !forceRuntime ? ["--current"] : ["--targets", targets.sorted().joined(separator: ",")]
+        var a: [String] = useCurrent ? ["--current"] : ["--targets", targets.sorted().joined(separator: ",")]
         a += ["--channel", channel]
-        let shas = cherryPicks.split(whereSeparator: { $0 == "," || $0.isWhitespace }).joined(separator: ",")
-        if !shas.isEmpty { a += ["--cherry-pick", shas] }
+        if !cherryPickSHAs.isEmpty { a += ["--cherry-pick", cherryPickSHAs.joined(separator: ",")] }
         if forceRuntime { a.append("--force-runtime") }
         return a
     }
+
+    // Hotfix candidates: commits on origin/main since the target's release tag.
+    @State private var candidates: [CandidateCommit] = []
+    @State private var candidatesBase: String?
+    @State private var candidatesError: String?
 
     private var args: [String] {
         var a = sourceArgs + ["--platform", platform, "--message", message.trimmingCharacters(in: .whitespacesAndNewlines)]
@@ -57,7 +77,7 @@ struct OTATab: View {
         forceRuntime ? ["OTA_FORCE_RUNTIME_CONFIRM": forceConfirmation.trimmingCharacters(in: .whitespaces)] : [:]
     }
 
-    private var hasTargets: Bool { (useCurrent && !forceRuntime) || !targets.isEmpty }
+    private var hasTargets: Bool { useCurrent || !targets.isEmpty }
 
     private var isValid: Bool {
         let forceOK = !forceRuntime || forceConfirmation.trimmingCharacters(in: .whitespaces) == targets.sorted().joined(separator: ",")
@@ -93,18 +113,7 @@ struct OTATab: View {
                 .pickerStyle(.segmented)
             }
 
-            Section("Installed versions") {
-                Toggle("Current main (its own runtime)", isOn: $useCurrent).disabled(forceRuntime)
-                if versions.isEmpty {
-                    Text("No release/* branches yet. They're created by a release.").foregroundStyle(.secondary)
-                }
-                ForEach(versions, id: \.self) { v in
-                    Toggle("release/\(v)", isOn: Binding(
-                        get: { targets.contains(v) },
-                        set: { if $0 { targets.insert(v) } else { targets.remove(v) } }))
-                    .disabled(useCurrent && !forceRuntime)
-                }
-            }
+            sourceSection
 
             changesSection
 
@@ -117,7 +126,6 @@ struct OTATab: View {
                         Text("\(Int(rollout))%").monospacedDigit().frame(width: 44, alignment: .trailing)
                     }
                 }
-                TextField("Cherry-pick commits", text: $cherryPicks, prompt: Text("Optional SHAs, comma separated"))
             }
 
             Section {
@@ -167,6 +175,9 @@ struct OTATab: View {
 
             if let job = previewJob {
                 Section {
+                    if let rt = job.otaResult?.blockedCurrentRuntime {
+                        blockedHint(runtime: rt)
+                    }
                     LogView(job: job).frame(minHeight: 240)
                 } header: {
                     HStack {
@@ -182,9 +193,121 @@ struct OTATab: View {
         .confirmationDialog("Publish OTA to \(channel)?", isPresented: $confirming, titleVisibility: .visible) {
             Button("Publish", role: forceRuntime || skipFingerprint ? .destructive : nil) { run() }
         } message: {
-            Text("\(useCurrent && !forceRuntime ? "Current main" : targets.sorted().joined(separator: ", ")) · \(platform) · \(Int(rollout))%\(critical ? " · CRITICAL" : "")\(forceRuntime ? " · FORCE RUNTIME" : "")\(skipFingerprint ? " · NO NATIVE CHECK" : "")")
+            Text("\(useCurrent ? "Main" : "Hotfix " + targets.sorted().joined(separator: ", ")) · \(platform)\(cherryPickSHAs.isEmpty ? "" : " · \(cherryPickSHAs.count) cherry-pick(s)") · \(Int(rollout))%\(critical ? " · CRITICAL" : "")\(forceRuntime ? " · FORCE RUNTIME" : "")\(skipFingerprint ? " · NO NATIVE CHECK" : "")")
         }
         .onDisappear { aiTask?.cancel() }
+        .task(id: candidatesKey) { await loadCandidates() }
+    }
+
+    // MARK: - Source
+
+    private var sourceSection: some View {
+        Section {
+            Picker("Source", selection: $source) {
+                Text("Main").tag(Source.main)
+                Text("Hotfix a release").tag(Source.hotfix)
+            }
+            .pickerStyle(.segmented)
+
+            if source == .main && !forceRuntime {
+                Text("Publishes origin/main to the version it's on. If main has native changes since that version's store build, the fingerprint check blocks it and you hotfix instead.")
+                    .font(.caption).foregroundStyle(.secondary)
+            } else {
+                if versions.isEmpty {
+                    Text("No releases yet. Each store release tags vX.Y.Z.").foregroundStyle(.secondary)
+                }
+                ForEach(versions, id: \.self) { v in
+                    Toggle("v\(v)", isOn: Binding(
+                        get: { targets.contains(v) },
+                        set: { if $0 { targets.insert(v) } else { targets.remove(v) } }))
+                }
+                if canCherryPick { commitPicker }
+            }
+        } header: {
+            Text("Source")
+        }
+    }
+
+    @ViewBuilder
+    private var commitPicker: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text("Fixes to cherry-pick").font(.callout.weight(.semibold))
+                Spacer()
+                if let candidatesBase {
+                    Text("on main since \(candidatesBase)").font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            if let candidatesError {
+                Text(candidatesError).font(.caption).foregroundStyle(.orange)
+            } else if targets.isEmpty {
+                Text("Pick a version above.").font(.caption).foregroundStyle(.secondary)
+            } else if candidates.isEmpty {
+                Text("Main has no commits since that release.").font(.caption).foregroundStyle(.secondary)
+            }
+            ScrollView {
+                VStack(alignment: .leading, spacing: 4) {
+                    ForEach(candidates) { c in
+                        Toggle(isOn: Binding(
+                            get: { pickedCommits.contains(c.sha) },
+                            set: { if $0 { pickedCommits.insert(c.sha) } else { pickedCommits.remove(c.sha) } })) {
+                            HStack(spacing: 6) {
+                                Text(c.sha.prefix(7)).font(.caption.monospaced()).foregroundStyle(.secondary)
+                                Text(c.subject).font(.callout).lineLimit(1)
+                                if c.native {
+                                    Label("native", systemImage: "cpu").font(.caption2).foregroundStyle(.orange)
+                                        .help("Touches files that can affect native code; the fingerprint check will likely block it")
+                                }
+                            }
+                        }
+                        .toggleStyle(.checkbox)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .frame(maxHeight: candidates.count > 8 ? 220 : nil)
+            TextField("Other commits", text: $cherryPicks, prompt: Text("Optional SHAs from other branches, comma separated"))
+            Text("The first hotfix for a version creates release/<version> from its tag and pushes it; later ones reuse it.")
+                .font(.caption).foregroundStyle(.secondary)
+        }
+    }
+
+    private func blockedHint(runtime: String) -> some View {
+        HStack(alignment: .top, spacing: 10) {
+            Image(systemName: "cpu").foregroundStyle(.orange)
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Main has native changes the \(runtime) store build doesn't have").font(.callout.weight(.semibold))
+                Text("Those changes ship in the next store release. To fix \(runtime) users now, publish only the fix commits as a hotfix.")
+                    .font(.caption).foregroundStyle(.secondary)
+                Button("Hotfix \(runtime) Instead", systemImage: "bandage") {
+                    source = .hotfix
+                    targets = [runtime]
+                }
+            }
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(.orange.opacity(0.08), in: .rect(cornerRadius: 8))
+    }
+
+    /// Reloads the candidate list when the hotfix target changes.
+    private var candidatesKey: String { canCherryPick ? targets.sorted().first ?? "" : "" }
+
+    private func loadCandidates() async {
+        guard canCherryPick, let version = targets.sorted().first else {
+            candidates = []; candidatesBase = nil; candidatesError = nil
+            return
+        }
+        do {
+            candidates = try await CandidateCommit.load(repoPath: project.repoPath, since: "v\(version)", branch: "origin/main")
+            candidatesBase = "v\(version)"
+            candidatesError = nil
+            pickedCommits.formIntersection(candidates.map(\.sha))
+        } catch is CancellationError {
+        } catch {
+            candidates = []
+            candidatesError = error.localizedDescription
+        }
     }
 
     // MARK: - Changes and Claude
@@ -303,7 +426,7 @@ private struct ChangesSummary: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .firstTextBaseline) {
-                Text(target.target == "current" ? "Current main" : "release/\(target.target)").font(.callout.weight(.semibold))
+                Text(target.target == "current" ? "Main" : "Hotfix \(target.target) (\(target.source))").font(.callout.weight(.semibold))
                 Text("runtime \(target.runtimeVersion)").font(.caption).foregroundStyle(.secondary)
                 Spacer()
                 Text("\(target.commits.count) commits · \(target.files.count) files").font(.caption).foregroundStyle(.secondary)
@@ -394,6 +517,34 @@ struct ClaudeReviewView: View {
                 Text(title).font(.caption.weight(.semibold)).foregroundStyle(.secondary)
                 ForEach(items, id: \.self) { Text("• \($0)").font(.callout).foregroundStyle(color) }
             }
+        }
+    }
+}
+
+/// A commit on main that could be cherry-picked into a hotfix.
+struct CandidateCommit: Identifiable, Sendable {
+    var sha: String
+    var subject: String
+    var native: Bool
+    var id: String { sha }
+
+    /// Same idea as NATIVE_RE in scripts/lib/harbor-common.sh: a hint only.
+    nonisolated(unsafe) private static let nativePath = /^(package\.json|app\.config\.(ts|js)|app\.json|eas\.json|version\.config\.js|react-native\.config\.js|Podfile|.*\.podspec|.*expo-module\.config\.json|(plugins|patches)\/.*|(.*\/)?(ios|android)\/.*)$/
+
+    static func load(repoPath: String, since base: String, branch: String) async throws -> [CandidateCommit] {
+        let command = "git fetch --quiet --tags origin 2>/dev/null; git log --no-merges --name-only --format=%x1e%H%x1f%s "
+            + Shell.quote("\(base)..\(branch)") + " --"
+        let out = try await ScriptProcess.capture(command: command, directory: repoPath, environment: JobEnvironment.base())
+        guard out.termination.succeeded else {
+            throw HarborError("Couldn't list commits since \(base): \(out.stderr.suffix(200))")
+        }
+        return out.stdout.split(separator: "\u{1e}").compactMap { record in
+            let lines = record.split(separator: "\n", omittingEmptySubsequences: true)
+            guard let head = lines.first else { return nil }
+            let parts = head.split(separator: "\u{1f}", maxSplits: 1)
+            guard parts.count == 2 else { return nil }
+            let native = lines.dropFirst().contains { (try? nativePath.wholeMatch(in: String($0))) != nil }
+            return CandidateCommit(sha: String(parts[0]), subject: String(parts[1]), native: native)
         }
     }
 }

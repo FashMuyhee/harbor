@@ -23,6 +23,8 @@ From the user, answering spec §9:
 | Update-policy host | **Firebase Remote Config** |
 | Play track | **production, 100%** (no staged rollout) |
 | `release/*` branches and tags | **Pushed to remote** |
+| Branching model (2026-10-16) | `dev` = daily work + `preview` OTAs → **Promote dev → main** (Harbor button, confirmed) → production OTAs **from `main`** (`--current`). Store releases are cut from `main` and only **tag** `vX.Y.Z` (with the native fingerprint); **no release branch per release**. When `main` has native changes the live binary lacks, the fingerprint check blocks the OTA and the fix goes out as a **hotfix**: `--targets <v> --cherry-pick <sha>`, which creates `release/<v>` from the tag only then. The user wants few branches and everything automatic. |
+| Next store release | **2.1.2, as is.** It was bumped (iOS 65, Android 61) but never built or released; live is 2.1.1 on both stores. Release with `--bump none` ("2.1.2 as is" in Harbor). |
 | Min macOS for Harbor | **macOS 26**, so SwiftData is fine |
 | Repo layout | Work directly in the real repo folder. **Don't create sibling worktrees/copies** of an app repo; the user didn't want that. Temporary worktrees are only for `ota.sh` under the repo's gitignored `.worktrees/`, per spec 4.5. |
 
@@ -114,6 +116,14 @@ Verified: `status.sh` JSON is valid, including the error path (`EAS_BIN=false`);
 - **Verified end to end (2026-10-16):** the CLI is installed via npm under fnm (`claude` 2.1.301), signed in, and its account default model is `claude-opus-5-5`. A shell review of force-publishing main → 2.1.0 (74 KB prompt) came back in ~25 s with `structured_output` holding all 10 schema keys. In Harbor (release/2.1.0 + force runtime, using a temporary local branch since deleted), the context loaded, the review rendered, and it flagged the `teleops-store-update` native module plus subtler risks (`StoreUpdateHost` at the root, SecureStore's sync API, the SQLCipher probe). "Apply Suggestions" wasn't clicked in the UI test.
 - **Live store state (2026-10-16, via Harbor with the user's ASC key):** App Store **2.1.1 Ready for sale**, TestFlight 2.1.1 (64) Valid; Play production 2.1.1 (58). → Bootstrap tag **`v2.1.1`** at the commit those builds came from (2.1.1 bump `d1f4d65` is the likely candidate; confirm), plus `release/2.1.1`.
 
+### Branching model: promote, tag-only releases, lazy hotfix branches (2026-10-16) 🟡 sandbox-tested, committed locally, NOT pushed
+- `release.sh`: `--bump none` releases app.version.json as is (no bump commit; tags HEAD). No `release/X.Y.Z` branch anymore; pushes `HEAD:main` + the tag atomically. Refuses a version that's not above the newest `v*` tag. Dry-run on the real repo: "releasing 2.1.2 as is (iOS 65, Android 61; no bump)", fingerprint `9a80008e010d`.
+- `lib/harbor-common.sh`: `resolve_release_ref` falls back to tag `v<v>` (`RR_FROM_TAG=1`); `NATIVE_RE` moved here.
+- `ota.sh`: `--targets` from a tag publishes the tag detached (nothing pushed); with `--cherry-pick` it creates `release/<v>` from the tag, cherry-picks, pushes (branch deleted again on conflict). `--current` on a never-released version says so; a fingerprint mismatch on `--current` prints the hotfix command.
+- New `scripts/promote.sh [--from dev] [--to main] [--dry-run] [--yes]`: promotes **origin/dev** (local unpushed commits are not included): fast-forward push of the exact commit, else a `--no-ff` merge in `.worktrees/promote` (the user's checkout is never touched); conflict → abort, list files, push nothing. Reports commits, native files in the promotion, and native files since the last release tag (→ "OTAs from main will be blocked").
+- Tested in a scratch repo with a bare origin + fake EAS: fast-forward, merge, conflict, no-TTY refusal, tag-only publish, first hotfix creating+pushing `release/2.1.2`, reuse of the existing branch, never-released errors. Real-repo `promote.sh --dry-run`: nothing to promote (`dev` = `main` = `a865e08`).
+- Harbor: header button **Promote dev → main** (sheet: dry run → commits, ff/merge, native warning → confirm → job). Release tab: "**2.1.2 as is**" segment, default when the local version has no tag and is above every release. OTA tab: **Source = Main | Hotfix a release**; hotfix lists released versions (tags ∪ release branches) and a checkbox picker of `origin/main` commits since `v<version>` (native-touching ones flagged); a blocked Main preview shows "Hotfix <v> Instead". Status "Releases" card is tag-based. Verified visually in the running app (Promote sheet, Release default, OTA source switch).
+
 ### Phases 5–6: Harbor macOS app 🟡 built, running, partly verified (git repo initialised here, committed locally)
 `~/Codes/personal/harbor` is now a git repo (no remote). The Xcode project is hand-written (`objectVersion 77`, **synchronized folder group**), so any file under `Harbor/` is compiled automatically and there's no need to edit the pbxproj. Build: `xcodebuild -project Harbor.xcodeproj -scheme Harbor -derivedDataPath build/DerivedData build`. Ad-hoc signed, no sandbox, no hardened runtime, Swift 6 + approachable concurrency, macOS 26.
 
@@ -151,7 +161,7 @@ Found and fixed: the Finder-launch PATH has no `npx`/`eas`, because fnm only liv
 | `eas-cli` | ❌ not installed globally; `npx -y eas-cli@latest` works (v25.0.0) and is logged in as `fashmuyhee` (also Admin on `soft-structures`, which owns both apps) |
 | Android SDK | at `~/Library/Android/sdk`, but **`ANDROID_HOME` unset** in `zsh -lc` |
 | Node in login shell | `zsh -lc` resolves `/opt/homebrew/bin/node`; the user's terminal uses **fnm** (initialised in `.zshrc`, which `-l` doesn't read). Matters for spec 5.3. |
-| teleops git | no `v*` tags, no `release/*` branches yet |
+| teleops git | no `v*` tags, no `release/*` branches yet; `dev` = `main` = `origin/*` at `a865e08` |
 | luckygrid working copy | on `sdk-update`, with uncommitted `package.json`/`package-lock.json` changes (not ours) and an untracked, not-gitignored `lucky-grid-production.aab` at the root. Don't touch it. |
 
 ---
@@ -160,11 +170,11 @@ Found and fixed: the Finder-launch PATH has no `npx`/`eas`, because fnm only liv
 
 | # | Question | Recommendation |
 |---|---|---|
-| — | Push `chore/expo-sdk-58-stable` + `chore/harbor-release-config` and fast-forward `main` to `aec1685`? | Yes, but get explicit approval |
+| — | Push `chore/expo-sdk-58-stable` + `chore/harbor-release-config` and fast-forward `main` (and `dev`) to the branch tip? | Yes, but get explicit approval. Then release 2.1.2 as is. |
 | A | Install `eas-cli` globally, or add it as a devDependency? | devDependency (pinned, CI-friendly); scripts already fall back to npx |
 | B | PATH for Harbor's login shell | Move `fnm env` + `export ANDROID_HOME=~/Library/Android/sdk` into `~/.zprofile` |
 | C | The spec's `staging` channel | Reuse the existing **`preview`** profile/channel |
-| E | Bootstrap tag `v2.1.2` + `release/2.1.2` | At the commit that produced the live 2.1.2 binaries. The bump commit was `9cf1156` (on dev history); confirm with the user what's live first |
+| E | Bootstrap tag `v2.1.1` (no branch needed now) | Live is 2.1.1 on both stores; tag the commit those builds came from (2.1.1 bump `d1f4d65` likely; confirm). Lets hotfixes reach 2.1.1 users until 2.1.2 ships. |
 | G | Policy storage | One dedicated Firebase project for both apps; the apps read Remote Config via the **REST fetch** endpoint from JS (no native dep, no rebuild); Harbor writes it with a service-account RS256 JWT (the same signer it needs for Play) |
 | H | Critical OTA: boolean `otaCritical` (spec) vs counter | Adopt luckygrid's **`otaCriticalIndex` counter** for both apps (a device that skipped a critical update still treats later ones as critical). Phase 2 shipped the boolean per spec; switching is a small change |
 | I | teleops' existing `UpdateGate` blocks on **every** OTA; the spec wants blocking only for critical | Confirm this behaviour change |
@@ -182,7 +192,7 @@ Spec §4.4. Notes specific to this repo:
   - Submit env vars present (unless `--no-submit`). Default `GOOGLE_SERVICE_ACCOUNT_KEY_PATH` to `./tele-ops-app-service-account.json` if it's unset and the file exists.
 - **Bump:** `jq` on `app.version.json`. `iosBuildNumber` +1 (string), `androidVersionCode` +1 (int), never decrease. Consider guarding against the EAS remote counter / ASC max build too.
 - **Git:**
-  - Commit `chore(release): vX.Y.Z`, tag `vX.Y.Z`, branch `release/X.Y.Z`, push all three.
+  - Commit `chore(release): vX.Y.Z`, tag `vX.Y.Z`, push both (no release branch; see the branching model in §1).
   - On build failure after the commit, leave the tag and print what happened. No rollback.
 - **Build:**
   - `eas build --local --profile production --platform <p> --output build/<p>-X.Y.Z.<ipa|aab> --non-interactive`.

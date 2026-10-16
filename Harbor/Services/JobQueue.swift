@@ -66,6 +66,14 @@ final class Job: Identifiable {
         resultData.flatMap { try? JSONDecoder().decode(ReleaseResult.self, from: $0) }
     }
 
+    var otaResult: OTAResult? {
+        resultData.flatMap { try? JSONDecoder().decode(OTAResult.self, from: $0) }
+    }
+
+    var promoteResult: PromoteResult? {
+        resultData.flatMap { try? JSONDecoder().decode(PromoteResult.self, from: $0) }
+    }
+
     var prettyResult: String? {
         guard let resultData,
               let object = try? JSONSerialization.jsonObject(with: resultData),

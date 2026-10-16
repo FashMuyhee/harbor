@@ -55,6 +55,7 @@ struct ProjectDetailView: View {
 struct ProjectHeader: View {
     @Environment(AppModel.self) private var model
     let project: Project
+    @State private var promoting = false
 
     var body: some View {
         HStack(spacing: 16) {
@@ -73,6 +74,11 @@ struct ProjectHeader: View {
                 Text(project.displayPath).font(.caption).foregroundStyle(.tertiary)
             }
             Spacer()
+            if project.hasScript("promote.sh") {
+                Button("Promote dev → main", systemImage: "arrow.up.forward.circle") { promoting = true }
+                    .buttonStyle(.bordered)
+                    .help("Move what's been tested on dev to main, ready for an OTA")
+            }
             Button("Show in Finder", systemImage: "folder") { NSWorkspace.shared.open(project.repoURL) }
                 .labelStyle(.iconOnly)
                 .buttonStyle(.bordered)
@@ -80,6 +86,7 @@ struct ProjectHeader: View {
         }
         .padding(.horizontal, 24)
         .padding(.vertical, 18)
+        .sheet(isPresented: $promoting) { PromoteSheet(project: project) }
     }
 }
 
@@ -198,19 +205,19 @@ struct StatusTab: View {
 
     private func releasesCard(_ report: StatusReport) -> some View {
         Card("Releases", systemImage: "tag") {
-            if report.git.releaseBranches.isEmpty && report.git.tags.isEmpty {
-                Text("No vX.Y.Z tags or release/* branches yet. They're created by the first release.")
+            let versions = report.git.releasedVersions
+            if versions.isEmpty {
+                Text("No releases yet. Each release tags vX.Y.Z; a release/X.Y.Z branch only appears if a hotfix is cherry-picked onto it.")
                     .font(.callout).foregroundStyle(.secondary)
             }
-            ForEach(report.git.releaseBranches) { rb in
-                InfoRow(title: rb.branch) {
-                    Text([rb.local == nil ? nil : "local", rb.remote == nil ? nil : "origin"].compactMap(\.self).joined(separator: " + ")
-                         + " · " + Fmt.relative(Fmt.date(rb.date)))
+            ForEach(versions.prefix(5), id: \.self) { v in
+                let tag = report.git.tags.first { $0.version == v }
+                let branch = report.git.releaseBranches.first { $0.version == v }
+                InfoRow(title: "v\(v)") {
+                    Text([tag.map { "tagged " + Fmt.relative(Fmt.date($0.date)) } ?? "no tag",
+                          branch.map { _ in "hotfix branch" }].compactMap(\.self).joined(separator: " · "))
                         .foregroundStyle(.secondary)
                 }
-            }
-            if !report.git.tags.isEmpty {
-                InfoRow("Tags", report.git.tags.map(\.tag).joined(separator: ", "))
             }
         }
     }
@@ -285,9 +292,10 @@ struct ReleaseTab: View {
     @Environment(AppModel.self) private var model
     let project: Project
 
-    enum VersionChoice: Hashable { case bump(SemVer.Part), exact }
+    enum VersionChoice: Hashable { case asIs, bump(SemVer.Part), exact }
 
-    @State private var versionChoice: VersionChoice = .bump(.patch)
+    /// nil until the user picks: then it follows `defaultChoice`.
+    @State private var pickedChoice: VersionChoice?
     @State private var exactVersion = ""
     @State private var platform = "all"
     @State private var submit = true
@@ -300,8 +308,22 @@ struct ReleaseTab: View {
 
     private var local: LocalVersionFile? { LocalVersionFile.read(repoPath: project.repoPath) }
 
+    /// The version in app.version.json was bumped but never released (no tag
+    /// v<version>, and above every release), so it can ship as is.
+    private var localIsUnreleased: Bool {
+        guard let local, let v = SemVer(local.version), let git = model.status.reports[project.id]?.git else { return false }
+        return !git.isReleased(local.version) && git.releasedVersions.compactMap(SemVer.init).allSatisfy { $0 < v }
+    }
+
+    private var defaultChoice: VersionChoice { localIsUnreleased ? .asIs : .bump(.patch) }
+    private var versionChoice: VersionChoice {
+        let choice = pickedChoice ?? defaultChoice
+        return choice == .asIs && !localIsUnreleased ? .bump(.patch) : choice
+    }
+
     private var targetVersion: String? {
         switch versionChoice {
+        case .asIs: local?.version
         case .bump(let part): local.flatMap { SemVer($0.version) }?.bumped(part).description
         case .exact: SemVer(exactVersion)?.description
         }
@@ -310,6 +332,7 @@ struct ReleaseTab: View {
     private var args: [String] {
         var a: [String]
         switch versionChoice {
+        case .asIs: a = ["--bump", "none"]
         case .bump(let part): a = ["--bump", part.rawValue]
         case .exact: a = ["--version", exactVersion.trimmingCharacters(in: .whitespaces)]
         }
@@ -338,7 +361,8 @@ struct ReleaseTab: View {
     private var form: some View {
         Form {
             Section("Version") {
-                Picker("Version", selection: $versionChoice) {
+                Picker("Version", selection: Binding(get: { versionChoice }, set: { pickedChoice = $0 })) {
+                    if localIsUnreleased, let local { Text("\(local.version) as is").tag(VersionChoice.asIs) }
                     ForEach(SemVer.Part.allCases) { Text($0.rawValue.capitalized).tag(VersionChoice.bump($0)) }
                     Text("Exact").tag(VersionChoice.exact)
                 }
@@ -348,8 +372,17 @@ struct ReleaseTab: View {
                 }
                 if let local {
                     LabeledContent("Result") {
-                        Text("\(local.version) → \(targetVersion ?? "?")   ·   iOS \(local.iosBuildNumber) → \((Int(local.iosBuildNumber) ?? 0) + 1)   ·   Android \(local.androidVersionCode) → \(local.androidVersionCode + 1)")
-                            .monospacedDigit()
+                        if versionChoice == .asIs {
+                            Text("\(local.version), no bump   ·   iOS \(local.iosBuildNumber)   ·   Android \(local.androidVersionCode)")
+                                .monospacedDigit()
+                        } else {
+                            Text("\(local.version) → \(targetVersion ?? "?")   ·   iOS \(local.iosBuildNumber) → \((Int(local.iosBuildNumber) ?? 0) + 1)   ·   Android \(local.androidVersionCode) → \(local.androidVersionCode + 1)")
+                                .monospacedDigit()
+                        }
+                    }
+                    if localIsUnreleased && versionChoice != .asIs {
+                        Text("\(local.version) was bumped but never released. \"\(local.version) as is\" ships it without another bump.")
+                            .font(.caption).foregroundStyle(.orange)
                     }
                 }
             }
@@ -366,7 +399,7 @@ struct ReleaseTab: View {
                     Text("Production").tag("production")
                 }
                 .disabled(!submit)
-                Toggle("Push commit, tag and release branch to origin", isOn: $push)
+                Toggle("Push to origin (main and the version tag)", isOn: $push)
                 Text(summary).font(.caption).foregroundStyle(.secondary)
             }
 
@@ -382,7 +415,7 @@ struct ReleaseTab: View {
                         .disabled(!canRun)
                 }
             } footer: {
-                Text("The dry run checks the tree, branch, toolchain and keys, and prints every command. Run is enabled once it passes with these exact options.")
+                Text("The dry run checks the tree, branch, toolchain and keys, and prints every command. Run is enabled once it passes with these exact options. A release only tags vX.Y.Z; a release branch is made later, only if a hotfix needs one.")
             }
 
             if let job = previewJob {
@@ -408,7 +441,7 @@ struct ReleaseTab: View {
 
     private var summary: String {
         let v = targetVersion ?? "the new version"
-        var s = "Commits and tags v\(v)"
+        var s = versionChoice == .asIs ? "Tags v\(v) (no bump)" : "Commits the bump and tags v\(v)"
         s += push ? ", pushes to origin, " : " locally (no push), "
         s += "then builds \(platform == "all" ? "iOS and Android" : platform) on this Mac with eas build --local."
         if submit {
