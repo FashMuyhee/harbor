@@ -13,6 +13,8 @@ struct SubmitExistingSection: View {
     @State private var releaseNotes = ""
     @State private var checkJobID: UUID?
     @State private var checkedPlan: StoreUpload.Plan?
+    /// Platforms that passed the last Check; Upload sends only these.
+    @State private var outcome = CheckOutcome()
     @State private var confirming = false
 
     private var versions: [String] { Array((model.status.reports[project.id]?.git.releasedVersions ?? []).prefix(4)) }
@@ -39,7 +41,18 @@ struct SubmitExistingSection: View {
 
     private var checkJob: Job? { model.jobs.job(id: checkJobID) }
     private var checkIsCurrent: Bool { checkJob != nil && checkedPlan == plan }
-    private var canRun: Bool { checkIsCurrent && checkJob?.status == .succeeded && missing.isEmpty }
+    /// What Upload will do: the chosen platforms that passed the check.
+    private var uploadable: StoreUpload.Plan? {
+        guard var p = plan, checkIsCurrent, let job = checkJob, !job.status.isActive else { return nil }
+        p.ios = p.ios && outcome.passed.contains("ios")
+        p.android = p.android && outcome.passed.contains("android")
+        return p.ios || p.android ? p : nil
+    }
+    private var skipped: [String] {
+        guard let p = plan, let u = uploadable else { return [] }
+        return [p.ios && !u.ios ? "iOS" : nil, p.android && !u.android ? "Android" : nil].compactMap(\.self)
+    }
+    private var canRun: Bool { uploadable != nil && missing.isEmpty }
 
     var body: some View {
         if !versions.isEmpty {
@@ -71,11 +84,13 @@ struct SubmitExistingSection: View {
                     }
                 }
                 HStack {
-                    Button("Check", systemImage: "checklist") { start(commit: false) }
+                    Button("Check", systemImage: "checklist") { if let p = plan { start(p, commit: false) } }
                         .disabled(!missing.isEmpty)
                     Spacer()
                     if checkJob != nil && !checkIsCurrent {
                         Text("Options changed, check again.").font(.caption).foregroundStyle(.orange)
+                    } else if !skipped.isEmpty {
+                        Text("\(skipped.joined(separator: " and ")) failed the check; Upload skips it.").font(.caption).foregroundStyle(.orange)
                     }
                     Button("Upload…", systemImage: "paperplane.fill") { confirming = true }
                         .buttonStyle(.borderedProminent)
@@ -95,10 +110,10 @@ struct SubmitExistingSection: View {
             } header: {
                 Text("Upload an existing build")
             } footer: {
-                Text("Uploads build/<platform>-<version> from an earlier release, for when an upload failed after a good build. Check uploads the Android bundle into a Play edit, validates it and discards it, and checks the iOS build isn't in App Store Connect yet. Nothing is rebuilt, bumped, tagged or pushed.")
+                Text("Uploads build/<platform>-<version> from an earlier release, for when an upload failed after a good build. Check uploads the Android bundle into a Play edit, validates it and discards it, and checks the iOS build isn't in App Store Connect yet. Each platform goes ahead on its own. Nothing is rebuilt, bumped, tagged or pushed.")
             }
             .confirmationDialog("Upload \(version ?? "") to \(track)?", isPresented: $confirming, titleVisibility: .visible) {
-                Button("Upload") { start(commit: true) }
+                Button("Upload") { if let u = uploadable { start(u, commit: true) } }
             } message: {
                 Text(summary)
             }
@@ -106,15 +121,19 @@ struct SubmitExistingSection: View {
     }
 
     private var summary: String {
-        guard let plan else { return "" }
+        guard let plan = uploadable else { return "" }
         return [plan.ios ? "App Store: upload to TestFlight." : nil,
-                plan.android ? "Google Play: \(track == "internal" ? "internal testing" : "PRODUCTION") at 100%." : nil]
+                plan.android ? "Google Play: \(track == "internal" ? "internal testing" : "PRODUCTION") at 100%." : nil,
+                skipped.isEmpty ? nil : "Skipped (failed the check): \(skipped.joined(separator: ", "))."]
             .compactMap(\.self).joined(separator: "\n")
     }
 
-    private func start(commit: Bool) {
-        guard let plan else { return }
-        let job = StoreUpload.enqueue(plan, project: project.ref, jobs: model.jobs, commit: commit)
+    private func start(_ plan: StoreUpload.Plan, commit: Bool) {
+        let outcome = CheckOutcome()
+        if !commit { self.outcome = outcome }
+        var record: (@MainActor (String) -> Void)?
+        if !commit { record = { platform in outcome.passed.insert(platform) } }
+        let job = StoreUpload.enqueue(plan, project: project.ref, jobs: model.jobs, commit: commit, passed: record)
         if commit {
             model.showJob(job)
         } else {

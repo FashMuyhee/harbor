@@ -16,6 +16,9 @@ struct PromoteToProductionSection: View {
     @State private var releaseType = "AFTER_APPROVAL"
     @State private var checkJobID: UUID?
     @State private var checkedInputs: Inputs?
+    /// Stores that passed the last Check ("ios", "play"). Promote acts on
+    /// these only, so one store failing doesn't hold back the other.
+    @State private var outcome = CheckOutcome()
     @State private var confirming = false
 
     struct Inputs: Equatable {
@@ -42,7 +45,19 @@ struct PromoteToProductionSection: View {
 
     private var checkJob: Job? { model.jobs.job(id: checkJobID) }
     private var checkIsCurrent: Bool { checkJob != nil && checkedInputs == inputs }
-    private var canPromote: Bool { isValid && checkIsCurrent && checkJob?.status == .succeeded }
+    private var checkFinished: Bool { checkJob.map { !$0.status.isActive } ?? false }
+    /// What Promote will do: the included stores that passed the check.
+    private var promotable: Inputs? {
+        guard var i = inputs, checkIsCurrent, checkFinished else { return nil }
+        i.ios = i.ios && outcome.passed.contains("ios")
+        i.play = i.play && outcome.passed.contains("play")
+        return i.ios || i.play ? i : nil
+    }
+    private var skipped: [String] {
+        guard let i = inputs, let p = promotable else { return [] }
+        return [i.ios && !p.ios ? "App Store" : nil, i.play && !p.play ? "Google Play" : nil].compactMap(\.self)
+    }
+    private var canPromote: Bool { isValid && promotable != nil }
 
     var body: some View {
         if versions.isEmpty {
@@ -65,7 +80,7 @@ struct PromoteToProductionSection: View {
 
             commonSection
                 .confirmationDialog("Promote \(version ?? "") to production?", isPresented: $confirming, titleVisibility: .visible) {
-                    Button("Promote") { run(commit: true) }
+                    Button("Promote") { if let p = promotable { run(p, commit: true) } }
                 } message: {
                     Text(summary)
                 }
@@ -109,11 +124,13 @@ struct PromoteToProductionSection: View {
             TextField("What's New", text: $whatsNew, prompt: Text("Release notes for both stores"), axis: .vertical)
                 .lineLimit(3...8)
             HStack {
-                Button("Check", systemImage: "checklist") { run(commit: false) }
+                Button("Check", systemImage: "checklist") { if let i = inputs { run(i, commit: false) } }
                     .disabled(!isValid)
                 Spacer()
                 if checkJob != nil && !checkIsCurrent {
                     Text("Options changed, check again.").font(.caption).foregroundStyle(.orange)
+                } else if !skipped.isEmpty {
+                    Text("\(skipped.joined(separator: " and ")) failed the check; Promote skips it.").font(.caption).foregroundStyle(.orange)
                 }
                 Button("Promote to Production…", systemImage: "arrow.up.circle.fill") { confirming = true }
                     .buttonStyle(.borderedProminent)
@@ -133,15 +150,16 @@ struct PromoteToProductionSection: View {
         } header: {
             Text("Both stores")
         } footer: {
-            Text("Check reads both stores and validates the Play change without committing it; Promote submits the App Store version for review and moves the Play release to production.")
+            Text("Check reads both stores and validates the Play change without committing it; Promote submits the App Store version for review and moves the Play release to production. Each store goes ahead on its own: one failing the check doesn't stop the other.")
         }
     }
 
     private var summary: String {
-        guard let i = inputs else { return "" }
+        guard let i = promotable else { return "" }
         return [
             i.ios ? "App Store: submit \(i.version) (\(i.iosBuild)) for review, release \(i.releaseType == "MANUAL" ? "manually" : "automatically after approval")." : nil,
             i.play ? "Google Play: \(i.version) (\(i.playCode)) from \(i.fromTrack) to production at 100%." : nil,
+            skipped.isEmpty ? nil : "Skipped (failed the check): \(skipped.joined(separator: ", "))."
         ].compactMap(\.self).joined(separator: "\n")
     }
 
@@ -160,9 +178,10 @@ struct PromoteToProductionSection: View {
         }
     }
 
-    private func run(commit: Bool) {
-        guard let i = inputs else { return }
+    private func run(_ i: Inputs, commit: Bool) {
         let ref = project.ref
+        let outcome = CheckOutcome()
+        if !commit { self.outcome = outcome }
         let ascAppID = project.ascAppID, package = project.androidPackage
         let job = model.jobs.runInApp(
             project: ref,
@@ -177,6 +196,7 @@ struct PromoteToProductionSection: View {
                     try await StorePromotion.submitAppStore(
                         .init(appID: ascAppID, version: i.version, buildNumber: i.iosBuild, whatsNew: i.whatsNew, releaseType: i.releaseType),
                         credentials: creds, commit: commit, log: log)
+                    if !commit { outcome.passed.insert("ios") }
                 } catch is CancellationError {
                     throw CancellationError()
                 } catch {
@@ -190,6 +210,7 @@ struct PromoteToProductionSection: View {
                     try await StorePromotion.promotePlay(
                         .init(packageName: package, versionCode: i.playCode, versionName: i.version, fromTrack: i.fromTrack, releaseNotes: i.whatsNew),
                         account: account, commit: commit, log: log)
+                    if !commit { outcome.passed.insert("play") }
                 } catch is CancellationError {
                     throw CancellationError()
                 } catch {
@@ -203,7 +224,7 @@ struct PromoteToProductionSection: View {
             model.showJob(job)
         } else {
             checkJobID = job.id
-            checkedInputs = i
+            checkedInputs = inputs
         }
     }
 }

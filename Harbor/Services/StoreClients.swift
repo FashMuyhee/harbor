@@ -215,9 +215,13 @@ struct GooglePlayClient {
         let (data, response) = try await URLSession.shared.data(for: request)
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
         guard (200..<300).contains(status) else {
-            struct GError: Decodable { struct E: Decodable { var message: String? }; var error: E }
-            let message = (try? JSONDecoder().decode(GError.self, from: data))?.error.message
-            throw HarborError("Play API HTTP \(status)\(message.map { " — \($0)" } ?? "")")
+            struct GError: Decodable {
+                struct E: Decodable { var message: String?; var status: String?; struct D: Decodable { var reason: String? }; var errors: [D]? }
+                var error: E
+            }
+            let e = (try? JSONDecoder().decode(GError.self, from: data))?.error
+            let reason = e?.errors?.compactMap(\.reason).first ?? e?.status
+            throw HarborError("Play API HTTP \(status)\(reason.map { " (\($0))" } ?? "")\(e?.message.map { " — \($0)" } ?? "")")
         }
         return data
     }

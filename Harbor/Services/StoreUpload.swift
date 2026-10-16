@@ -350,9 +350,11 @@ extension StoreUpload {
     }
 
     /// Uploads each platform in `plan` as one in-app job. One store failing
-    /// doesn't stop the other; the job fails if either did.
+    /// doesn't stop the other; the job fails if either did. `passed` hears
+    /// each platform ("ios", "android") that got through.
     @MainActor @discardableResult
-    static func enqueue(_ plan: Plan, project: ProjectRef, jobs: JobQueue, commit: Bool, title: String? = nil) -> Job {
+    static func enqueue(_ plan: Plan, project: ProjectRef, jobs: JobQueue, commit: Bool, title: String? = nil,
+                        passed: (@MainActor (String) -> Void)? = nil) -> Job {
         let platforms = [plan.ios ? "ios" : nil, plan.android ? "android" : nil].compactMap(\.self)
         let ipa = plan.iosArtifact ?? artifact(repoPath: project.repoPath, platform: "ios", version: plan.version)
         let aab = plan.androidArtifact ?? artifact(repoPath: project.repoPath, platform: "android", version: plan.version)
@@ -367,6 +369,7 @@ extension StoreUpload {
                     guard let creds = ASCCredentials.load(project.id) else { throw HarborError("No App Store Connect key in Settings.") }
                     guard !project.ascAppID.isEmpty else { throw HarborError("No App Store Connect app ID in Settings.") }
                     try await uploadAppStore(.init(appID: project.ascAppID, ipa: ipa), credentials: creds, commit: commit, log: log)
+                    passed?("ios")
                 } catch is CancellationError {
                     throw CancellationError()
                 } catch {
@@ -381,6 +384,7 @@ extension StoreUpload {
                     try await uploadPlay(.init(packageName: project.androidPackage, bundle: aab, versionName: plan.version, track: plan.track,
                                                releaseNotes: plan.releaseNotes, expectedVersionCode: plan.expectedVersionCode),
                                          account: account, commit: commit, log: log)
+                    passed?("android")
                 } catch is CancellationError {
                     throw CancellationError()
                 } catch {
@@ -391,4 +395,11 @@ extension StoreUpload {
             if !failures.isEmpty { throw HarborError("\(failures.joined(separator: " and ")) failed") }
         }
     }
+}
+
+/// Which stores got through a Check, filled in as the job runs. A main-actor
+/// class (Sendable, unlike a Binding) so the job's callbacks can update it.
+@MainActor @Observable
+final class CheckOutcome {
+    var passed: Set<String> = []
 }
