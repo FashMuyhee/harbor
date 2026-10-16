@@ -39,7 +39,9 @@ final class Job: Identifiable {
     let queuedAt: Date
     var startedAt: Date?
     var endedAt: Date?
+    /// The tail of the log kept in memory; the log file has all of it.
     var lines: [LogLine] = []
+    @ObservationIgnored private var nextLineID = 0
     var resultData: Data?
     var failure: String?
     var logFile: URL?
@@ -92,7 +94,11 @@ final class Job: Identifiable {
         return String(decoding: pretty, as: UTF8.self)
     }
 
-    var fullLog: String { lines.map(\.text).joined(separator: "\n") }
+    var fullLog: String {
+        // Restored or trimmed jobs only hold a tail; the file is the whole log.
+        if isRestored || nextLineID > lines.count, let logFile, let text = try? String(contentsOf: logFile, encoding: .utf8) { return text }
+        return lines.map(\.text).joined(separator: "\n")
+    }
 
     // MARK: History
 
@@ -145,6 +151,8 @@ final class Job: Identifiable {
         }
     }
 
+    static let maxLinesInMemory = 20_000
+
     /// Reads a restored job's log back from disk (the last 20,000 lines).
     func loadLogIfNeeded() {
         guard isRestored, lines.isEmpty, let logFile else { return }
@@ -152,7 +160,7 @@ final class Job: Identifiable {
             lines = [LogLine(id: 0, stream: .stderr, text: "── The log file is gone: \(logFile.path) ──")]
             return
         }
-        lines = text.split(separator: "\n", omittingEmptySubsequences: false).suffix(20_000).enumerated()
+        lines = text.split(separator: "\n", omittingEmptySubsequences: false).suffix(Self.maxLinesInMemory).enumerated()
             .map { LogLine(id: $0.offset, stream: .stdout, text: String($0.element)) }
         if lines.last?.text.isEmpty == true { lines.removeLast() }
     }
@@ -180,7 +188,10 @@ final class Job: Identifiable {
         if text.hasPrefix("RESULT_JSON:") {
             resultData = Data(text.dropFirst("RESULT_JSON:".count).utf8)
         }
-        lines.append(LogLine(id: lines.count, stream: stream, text: text))
+        lines.append(LogLine(id: nextLineID, stream: stream, text: text))
+        nextLineID += 1
+        // A verbose native build can print hundreds of thousands of lines.
+        if lines.count > Self.maxLinesInMemory + 5_000 { lines.removeFirst(lines.count - Self.maxLinesInMemory) }
         logHandle?.write(Data((text + "\n").utf8))
     }
 }
@@ -361,7 +372,7 @@ final class JobQueue {
         saveHistory()
         job.task = Task { [weak self] in
             do {
-                try await work { [weak job] line in job?.append(.stdout, line) }
+                try await work { line in job.append(.stdout, line) }
                 try Task.checkCancellation()
                 self?.finishInApp(job, failure: nil)
             } catch is CancellationError {

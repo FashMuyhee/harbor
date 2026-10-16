@@ -60,9 +60,7 @@ struct JobRow: View {
                 Text("\(job.project.name) · \(job.kind.rawValue)").font(.caption).foregroundStyle(.secondary)
             }
             Spacer()
-            TimelineView(.periodic(from: .now, by: 1)) { _ in
-                Text(job.duration.map(Fmt.duration) ?? "queued").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
-            }
+            JobDurationText(job: job, placeholder: "queued").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
         }
         .padding(.vertical, 2)
     }
@@ -112,9 +110,7 @@ struct JobDetailView: View {
                     if let started = job.startedAt {
                         Text("Started \(started.formatted(Calendar.current.isDateInToday(started) ? .dateTime.hour().minute().second() : .dateTime.month().day().hour().minute()))")
                     }
-                    TimelineView(.periodic(from: .now, by: 1)) { _ in
-                        Text(job.duration.map(Fmt.duration) ?? "")
-                    }
+                    JobDurationText(job: job, placeholder: "")
                     if let failure = job.failure { Text(failure).foregroundStyle(.red) }
                 }
                 .font(.caption)
@@ -187,4 +183,21 @@ struct LogView: View {
         if lower.contains("no error") || lower.contains("0 error") || lower.contains("without error") { return false }
         return lower.range(of: #"\berror(s|ed)?\b"#, options: .regularExpression) != nil
     }
+}
+
+/// A job's elapsed time. Only a running job ticks: finished rows in a long
+/// history would otherwise redraw every second for nothing.
+struct JobDurationText: View {
+    let job: Job
+    let placeholder: String
+
+    var body: some View {
+        if job.status.isRunning {
+            TimelineView(.periodic(from: .now, by: 1)) { _ in label }
+        } else {
+            label
+        }
+    }
+
+    private var label: Text { Text(job.duration.map(Fmt.duration) ?? placeholder) }
 }

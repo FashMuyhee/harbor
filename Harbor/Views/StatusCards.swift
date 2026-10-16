@@ -36,10 +36,8 @@ struct ProjectJobsCard: View {
             Spacer()
             VStack(alignment: .trailing, spacing: 1) {
                 Text(Self.when(job)).monospacedDigit()
-                TimelineView(.periodic(from: .now, by: 1)) { _ in
-                    Text(job.duration.map(Fmt.duration) ?? "waiting").monospacedDigit()
-                }
-                .font(.caption).foregroundStyle(.secondary)
+                JobDurationText(job: job, placeholder: "waiting").monospacedDigit()
+                    .font(.caption).foregroundStyle(.secondary)
             }
         }
         .font(.callout)
