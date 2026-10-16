@@ -16,6 +16,7 @@ struct OTATab: View {
     @State private var forceRuntime = false
     @State private var forceConfirmation = ""
     @State private var skipFingerprint = false
+    @State private var showEscapeHatches = false
     @State private var previewJobID: UUID?
     @State private var previewArgs: [String] = []
     @State private var confirming = false
@@ -120,7 +121,7 @@ struct OTATab: View {
             }
 
             Section {
-                DisclosureGroup("Escape hatches") {
+                DisclosureGroup(isExpanded: $showEscapeHatches) {
                     Label("Force runtime publishes the current main JS to the selected older runtime(s). Only safe for pure-JS changes that the installed binary can run. A mistake can crash every user on that version.",
                           systemImage: "exclamationmark.triangle.fill")
                         .foregroundStyle(.red)
@@ -132,6 +133,19 @@ struct OTATab: View {
                     Toggle("Skip the native fingerprint check", isOn: $skipFingerprint)
                     Text("Only for builds with no v<version> tag to compare against. Without the check, nothing stops an update that needs native code the installed app doesn't have.")
                         .font(.caption).foregroundStyle(.secondary)
+                } label: {
+                    // The whole row toggles, not just the chevron.
+                    Button { withAnimation { showEscapeHatches.toggle() } } label: {
+                        HStack {
+                            Text("Escape hatches")
+                            if forceRuntime || skipFingerprint {
+                                Text("ON").font(.caption2.weight(.bold)).foregroundStyle(.red)
+                            }
+                            Spacer()
+                        }
+                        .contentShape(.rect)
+                    }
+                    .buttonStyle(.plain)
                 }
             }
 
@@ -183,6 +197,8 @@ struct OTATab: View {
                 Button("Ask Claude", systemImage: "sparkles") { askClaude() }
                     .buttonStyle(.borderedProminent)
                     .disabled(!hasTargets || aiActivity != nil)
+                    // A disabled prominent button keeps its tint in a grouped Form; dim it.
+                    .opacity(!hasTargets || aiActivity != nil ? 0.45 : 1)
                 Spacer()
                 if let aiActivity {
                     ProgressView().controlSize(.small)
