@@ -95,6 +95,8 @@ struct ProjectHeader: View {
 struct StatusTab: View {
     @Environment(AppModel.self) private var model
     let project: Project
+    /// The OTA card's channel; production by default.
+    @State private var otaChannel = "production"
 
     var body: some View {
         let report = model.status.reports[project.id]
@@ -130,6 +132,7 @@ struct StatusTab: View {
                         storesCard(store)
                         if let report { releasesCard(report) }
                         LocalBuildsCard(project: project)
+                        if let report { updatesCard(report) }
                     }
                     VStack(spacing: 18) {
                         ProjectJobsCard(project: project)
@@ -140,7 +143,6 @@ struct StatusTab: View {
                     }
                 }
 
-                if let report { updatesCard(report) }
                 if report == nil && model.status.loading.contains(project.id) {
                     ProgressView("Running status.sh…").frame(maxWidth: .infinity)
                 }
@@ -252,37 +254,41 @@ struct StatusTab: View {
     }
 
     private func updatesCard(_ report: StatusReport) -> some View {
-        Card("OTA updates", systemImage: "bolt") {
+        let names = report.channels.map(\.channel)
+        // Preview and production first, in that order, then any other channel.
+        let options = ["preview", "production"].filter(names.contains) + names.filter { $0 != "preview" && $0 != "production" }
+        let selected: String? = options.contains(otaChannel) ? otaChannel : options.contains("production") ? "production" : options.first
+        let channel = report.channels.first { $0.channel == selected }
+        return Card("OTA updates", systemImage: "bolt") {
+            if options.count > 1 {
+                Picker("Channel", selection: Binding(get: { selected ?? "" }, set: { otaChannel = $0 })) {
+                    ForEach(options, id: \.self) { Text($0.capitalized).tag($0) }
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .fixedSize()
+            }
+        } content: {
             if let error = report.eas?.updates.errorMessage {
                 Text(error).foregroundStyle(.orange).font(.caption)
             }
-            ForEach(report.channels) { channel in
-                DisclosureGroup {
-                    VStack(alignment: .leading, spacing: 10) {
-                        ForEach(channel.runtimes) { runtime in
-                            VStack(alignment: .leading, spacing: 4) {
-                                Text("Runtime \(runtime.runtimeVersion)").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
-                                ForEach(runtime.updates) { u in
-                                    HStack(alignment: .firstTextBaseline, spacing: 8) {
-                                        Text(u.title).lineLimit(1)
-                                        Spacer()
-                                        Text(u.platforms.joined(separator: " + ")).font(.caption).foregroundStyle(.secondary)
-                                        Text(u.ageText).font(.caption).foregroundStyle(.tertiary).frame(minWidth: 80, alignment: .trailing)
-                                    }
-                                    .font(.callout)
-                                }
+            if let channel {
+                ForEach(channel.runtimes) { runtime in
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Runtime \(runtime.runtimeVersion)").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                        ForEach(runtime.updates.prefix(4)) { u in
+                            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                                Text(u.title).lineLimit(1)
+                                Spacer()
+                                Text(u.platforms.joined(separator: " + ")).font(.caption).foregroundStyle(.secondary)
+                                Text(u.ageText).font(.caption).foregroundStyle(.tertiary)
                             }
+                            .font(.callout)
                         }
                     }
-                    .padding(.top, 6)
-                } label: {
-                    HStack {
-                        Text(channel.channel).font(.callout.weight(.semibold))
-                        Spacer()
-                        Text(channel.latest.map { "\($0.title) · \($0.ageText)" } ?? "—")
-                            .font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                    }
                 }
+            } else if report.eas?.updates.errorMessage == nil {
+                Text("No updates yet.").font(.callout).foregroundStyle(.secondary)
             }
         }
     }
@@ -338,8 +344,8 @@ struct ReleaseTab: View {
         case .bump(let part): a = ["--bump", part.rawValue]
         case .exact: a = ["--version", exactVersion.trimmingCharacters(in: .whitespaces)]
         }
-        a += ["--platform", platform]
-        if submit { a += ["--track", track] } else { a.append("--no-submit") }
+        // Harbor uploads to the stores itself once the build succeeds.
+        a += ["--platform", platform, "--no-submit"]
         if !push { a.append("--no-push") }
         return a
     }
@@ -395,7 +401,7 @@ struct ReleaseTab: View {
                     Text("iOS").tag("ios")
                     Text("Android").tag("android")
                 }
-                Toggle("Submit to the stores", isOn: $submit)
+                Toggle("Upload to the stores (from Harbor)", isOn: $submit)
                 Picker("Play track", selection: $track) {
                     Text("Internal testing").tag("internal")
                     Text("Production").tag("production")
@@ -458,7 +464,7 @@ struct ReleaseTab: View {
             let stores = [platform != "android" ? "TestFlight" : nil,
                           platform != "ios" ? "Play \(track == "internal" ? "internal testing" : "PRODUCTION")" : nil]
                 .compactMap(\.self).joined(separator: " and ")
-            s += " Submits to \(stores)."
+            s += " Then Harbor uploads to \(stores)."
         }
         return s
     }
@@ -483,8 +489,26 @@ struct ReleaseTab: View {
 
     private func run() {
         // Harbor asked for confirmation itself, so the script gets --yes.
-        let job = model.jobs.enqueue(Job(project: project.ref, kind: .build, title: "Release \(targetVersion ?? "")",
-                                         script: "scripts/release.sh", args: args + ["--yes"]))
+        let job = Job(project: project.ref, kind: .build, title: "Release \(targetVersion ?? "")",
+                      script: "scripts/release.sh", args: args + ["--yes"])
+        if submit {
+            let track = track
+            job.onSuccess = { [model] build in
+                guard let r = build.releaseResult, r.ok, let version = r.version else { return }
+                let built = r.artifacts ?? [:]
+                let plan = StoreUpload.Plan(
+                    version: version, ios: built["ios"].flatMap(\.self) != nil, android: built["android"].flatMap(\.self) != nil,
+                    track: track, releaseNotes: "",
+                    iosArtifact: built["ios"].flatMap(\.self).map { URL(fileURLWithPath: $0) },
+                    androidArtifact: built["android"].flatMap(\.self).map { URL(fileURLWithPath: $0) },
+                    expectedVersionCode: r.androidVersionCode)
+                guard plan.ios || plan.android else { return }
+                let upload = StoreUpload.enqueue(plan, project: build.project, jobs: model.jobs, commit: true,
+                                                 title: "Upload \(version) (\(track))")
+                model.showJob(upload)
+            }
+        }
+        model.jobs.enqueue(job)
         model.showJob(job)
     }
 }

@@ -50,6 +50,9 @@ final class Job: Identifiable {
     /// For `.store` jobs: the in-app work, cancelled by Cancel.
     @ObservationIgnored var task: Task<Void, Never>?
     @ObservationIgnored var environment: JobEnvironment?
+    /// Runs once if the job succeeds, e.g. Release's store upload after the
+    /// build. Not kept in history: a relaunch mid-build drops it.
+    @ObservationIgnored var onSuccess: (@MainActor (Job) -> Void)?
     @ObservationIgnored private var logHandle: FileHandle?
 
     init(project: ProjectRef, kind: Kind, title: String, script: String, args: [String], extraEnv: [String: String] = [:]) {
@@ -436,6 +439,8 @@ final class JobQueue {
         job.append(.stderr, "── \(job.status.rawValue.capitalized)\(job.failure.map { " (\($0))" } ?? "") after \(Fmt.duration(job.duration ?? 0)) ──")
         job.closeLog()
         onFinish?(job)
+        if job.status == .succeeded { job.onSuccess?(job) }
+        job.onSuccess = nil
         schedule()
     }
 }
