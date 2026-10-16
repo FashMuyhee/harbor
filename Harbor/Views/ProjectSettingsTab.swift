@@ -221,6 +221,9 @@ struct AddProjectSheet: View {
 
 struct SettingsView: View {
     @AppStorage(Shell.preludeKey) private var prelude = Shell.defaultPrelude
+    @AppStorage(ClaudeCLI.modelKey) private var claudeModel = ""
+    @State private var claudeStatus: ClaudeCLI.Status?
+    @State private var checkingClaude = false
     @State private var expoToken = ""
     @State private var hasToken = false
     @State private var shellOutput = ""
@@ -252,6 +255,45 @@ struct SettingsView: View {
             }
 
             Section {
+                LabeledContent("Status") {
+                    HStack {
+                        if checkingClaude {
+                            ProgressView().controlSize(.small)
+                        } else if let claudeStatus {
+                            Image(systemName: claudeStatus.signedIn == true ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                                .foregroundStyle(claudeStatus.signedIn == true ? .green : .orange)
+                            Text(claudeStatus.message).lineLimit(3)
+                        } else {
+                            Text("Not checked").foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Button("Check") { checkClaude() }.disabled(checkingClaude)
+                    }
+                }
+                if let path = claudeStatus?.path {
+                    LabeledContent("CLI", value: "\(path)\(claudeStatus?.version.map { " · \($0)" } ?? "")")
+                        .font(.caption)
+                }
+                Picker("Model", selection: $claudeModel) {
+                    Text("Account default").tag("")
+                    Text("Claude Opus 5.5").tag("claude-opus-5-5")
+                    Text("Claude Sonnet 5.5 (faster)").tag("claude-sonnet-5-5")
+                }
+                if claudeStatus?.signedIn != true {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("One-time setup in Terminal:").font(.caption.weight(.semibold))
+                        Text("npm install -g @anthropic-ai/claude-code").font(.caption.monospaced()).textSelection(.enabled)
+                        Text("claude   → then type /login and choose your Claude account").font(.caption.monospaced()).textSelection(.enabled)
+                    }
+                    .padding(.vertical, 2)
+                }
+            } header: {
+                Text("Claude")
+            } footer: {
+                Text("OTA reviews run Claude Code on this Mac in headless mode with your Claude subscription. No API key; no tools, so it only sees the changes Harbor sends.")
+            }
+
+            Section {
                 TextEditor(text: $prelude)
                     .font(.caption.monospaced())
                     .frame(height: 54)
@@ -278,8 +320,16 @@ struct SettingsView: View {
             }
         }
         .formStyle(.grouped)
-        .frame(width: 520)
+        .frame(width: 560)
         .onAppear { hasToken = Secret.expoToken != nil }
+    }
+
+    private func checkClaude() {
+        checkingClaude = true
+        Task {
+            claudeStatus = await ClaudeCLI.status()
+            checkingClaude = false
+        }
     }
 
     private func checkShell() {

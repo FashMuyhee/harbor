@@ -124,21 +124,43 @@ final class ScriptProcess: @unchecked Sendable {
         var stderr: String
     }
 
-    /// Run to completion and collect the output (for short read-only commands).
+    /// Run to completion and collect the output (for read-only commands).
+    /// Cancelling the calling task terminates the process group.
     static func capture(command: String, directory: String, environment: [String: String]) async throws -> Captured {
         let collector = Collector()
-        return try await withCheckedThrowingContinuation { continuation in
-            do {
-                _ = try launch(
-                    command: command, directory: directory, environment: environment,
-                    onLine: { stream, line in collector.append(stream, line) },
-                    onExit: { termination in
-                        let (out, err) = collector.text()
-                        continuation.resume(returning: Captured(termination: termination, stdout: out, stderr: err))
-                    })
-            } catch {
-                continuation.resume(throwing: error)
+        let handle = Handle()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                do {
+                    let process = try launch(
+                        command: command, directory: directory, environment: environment,
+                        onLine: { stream, line in collector.append(stream, line) },
+                        onExit: { termination in
+                            let (out, err) = collector.text()
+                            continuation.resume(returning: Captured(termination: termination, stdout: out, stderr: err))
+                        })
+                    handle.set(process)
+                } catch {
+                    continuation.resume(throwing: error)
+                }
             }
+        } onCancel: {
+            handle.terminate()
+        }
+    }
+
+    /// Lets the cancellation handler reach a process that may not have started yet.
+    private final class Handle: @unchecked Sendable {
+        private let lock = NSLock()
+        private var process: ScriptProcess?
+        private var cancelled = false
+        func set(_ p: ScriptProcess) {
+            let cancelNow = lock.withLock { process = p; return cancelled }
+            if cancelNow { p.terminate(grace: .seconds(2)) }
+        }
+        func terminate() {
+            let p = lock.withLock { cancelled = true; return process }
+            p?.terminate(grace: .seconds(2))
         }
     }
 
