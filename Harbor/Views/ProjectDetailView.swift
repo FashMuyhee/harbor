@@ -129,8 +129,10 @@ struct StatusTab: View {
                     VStack(spacing: 18) {
                         storesCard(store)
                         if let report { releasesCard(report) }
+                        LocalBuildsCard(project: project)
                     }
                     VStack(spacing: 18) {
+                        ProjectJobsCard(project: project)
                         if let report {
                             gitCard(report)
                             buildsCard(report)
@@ -223,7 +225,7 @@ struct StatusTab: View {
     }
 
     private func buildsCard(_ report: StatusReport) -> some View {
-        Card("EAS builds", systemImage: "hammer") {
+        Card("EAS builds", systemImage: "cloud") {
             if let error = report.eas?.builds.errorMessage {
                 Text(error).foregroundStyle(.orange).font(.caption)
             }
@@ -434,6 +436,10 @@ struct ReleaseTab: View {
                     }
                 }
             }
+
+            SubmitExistingSection(project: project)
+
+            PromoteToProductionSection(project: project)
         }
         .formStyle(.grouped)
         .confirmationDialog("Release \(targetVersion ?? "")?", isPresented: $confirming, titleVisibility: .visible) {

@@ -84,16 +84,29 @@ struct AppStoreConnectClient {
     }
 
     private func get(_ path: String, _ query: [String: String]) async throws -> Data {
+        try await send("GET", path, query: query)
+    }
+
+    /// One App Store Connect API call; `body` is JSON:API (`{"data": …}`).
+    func send(_ method: String, _ path: String, query: [String: String] = [:], body: [String: Any]? = nil) async throws -> Data {
         var components = URLComponents(string: "https://api.appstoreconnect.apple.com/v1/\(path)")!
-        components.queryItems = query.sorted { $0.key < $1.key }.map { URLQueryItem(name: $0.key, value: $0.value) }
+        if !query.isEmpty {
+            components.queryItems = query.sorted { $0.key < $1.key }.map { URLQueryItem(name: $0.key, value: $0.value) }
+        }
         var request = URLRequest(url: components.url!)
+        request.httpMethod = method
         request.setValue("Bearer \(try token())", forHTTPHeaderField: "Authorization")
+        if let body {
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            request.httpBody = try JSONSerialization.data(withJSONObject: body)
+        }
         let (data, response) = try await URLSession.shared.data(for: request)
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
         guard (200..<300).contains(status) else {
             struct Errors: Decodable { struct E: Decodable { var title: String?; var detail: String? }; var errors: [E] }
-            let detail = (try? JSONDecoder().decode(Errors.self, from: data))?.errors.first.map { [$0.title, $0.detail].compactMap(\.self).joined(separator: ": ") }
-            throw HarborError("App Store Connect HTTP \(status)\(detail.map { " — \($0)" } ?? "")")
+            let detail = (try? JSONDecoder().decode(Errors.self, from: data))?.errors
+                .map { [$0.title, $0.detail].compactMap(\.self).joined(separator: ": ") }.joined(separator: "; ")
+            throw HarborError("App Store Connect \(method) \(path): HTTP \(status)\(detail.map { " — \($0)" } ?? "")")
         }
         return data
     }
@@ -163,7 +176,7 @@ struct AppStoreConnectClient {
 struct GooglePlayClient {
     var account: PlayServiceAccount
 
-    private func accessToken() async throws -> String {
+    func accessToken() async throws -> String {
         let tokenURI = account.token_uri ?? "https://oauth2.googleapis.com/token"
         let now = Int(Date().timeIntervalSince1970)
         let assertion = try JWT.rs256(claims: [
@@ -187,11 +200,15 @@ struct GooglePlayClient {
         return token.access_token
     }
 
-    private func call(_ method: String, _ path: String, token: String) async throws -> Data {
+    /// One Play Developer API call. POSTs without a body send `{}`.
+    func call(_ method: String, _ path: String, token: String, body: [String: Any]? = nil) async throws -> Data {
         var request = URLRequest(url: URL(string: "https://androidpublisher.googleapis.com/androidpublisher/v3/\(path)")!)
         request.httpMethod = method
         request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-        if method == "POST" {
+        if let body {
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            request.httpBody = try JSONSerialization.data(withJSONObject: body)
+        } else if method == "POST" {
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
             request.httpBody = Data("{}".utf8)
         }

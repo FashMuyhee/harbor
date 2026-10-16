@@ -143,36 +143,48 @@ struct LogView: View {
     @State private var follow = true
 
     var body: some View {
-        ScrollViewReader { proxy in
-            ScrollView([.vertical, .horizontal]) {
-                LazyVStack(alignment: .leading, spacing: 0) {
-                    ForEach(job.lines) { line in
-                        Text(line.text.isEmpty ? " " : line.text)
-                            .foregroundStyle(color(for: line.text))
-                            .fixedSize(horizontal: true, vertical: false)
-                            .id(line.id)
-                    }
+        // Follow by anchoring to the bottom as the log grows. scrollTo(_:)
+        // would also scroll any Form this log sits in.
+        ScrollView([.vertical, .horizontal]) {
+            LazyVStack(alignment: .leading, spacing: 0) {
+                ForEach(job.lines) { line in
+                    Text(line.text.isEmpty ? " " : line.text)
+                        .foregroundStyle(color(for: line.text))
+                        .fixedSize(horizontal: true, vertical: false)
                 }
-                .font(.system(size: 11, design: .monospaced))
-                .textSelection(.enabled)
-                .padding(10)
             }
-            .background(Color(nsColor: .textBackgroundColor))
-            .onChange(of: job.lines.count) { _, count in
-                if follow, count > 0 { proxy.scrollTo(count - 1, anchor: .bottomLeading) }
-            }
-            .onAppear { if let last = job.lines.last { proxy.scrollTo(last.id, anchor: .bottomLeading) } }
-            .overlay(alignment: .bottomTrailing) {
-                Toggle("Follow", isOn: $follow).toggleStyle(.button).controlSize(.small).padding(8)
-            }
+            .font(.system(size: 11, design: .monospaced))
+            .textSelection(.enabled)
+            .padding(10)
+        }
+        .defaultScrollAnchor(.bottomLeading, for: .initialOffset)
+        .defaultScrollAnchor(follow ? .bottomLeading : nil, for: .sizeChanges)
+        .background(Color(nsColor: .textBackgroundColor))
+        .overlay(alignment: .bottomTrailing) {
+            Toggle("Follow", isOn: $follow).toggleStyle(.button).controlSize(.small).padding(8)
         }
     }
 
     private func color(for text: String) -> Color {
-        if text.hasPrefix("✗") || text.localizedCaseInsensitiveContains("error") { return .red }
+        // Before the "error" check: a passing result still carries "error":null.
+        if text.hasPrefix("RESULT_JSON:") { return Self.resultIsOK(text) ? .green : .red }
+        if text.hasPrefix("✗") || Self.mentionsError(text) { return .red }
         if text.hasPrefix("✓") { return .green }
         if text.hasPrefix("!") || text.hasPrefix("── ") { return .orange }
-        if text.hasPrefix("RESULT_JSON:") || text.hasPrefix("$ ") || text.hasPrefix("+ ") { return .blue }
+        if text.hasPrefix("$ ") || text.hasPrefix("+ ") { return .blue }
         return .primary
+    }
+
+    private static func resultIsOK(_ line: String) -> Bool {
+        let json = Data(line.dropFirst("RESULT_JSON:".count).utf8)
+        return ((try? JSONSerialization.jsonObject(with: json)) as? [String: Any])?["ok"] as? Bool ?? false
+    }
+
+    /// "error" as a word, not in "no errors", "0 errors" or "errorRecovery".
+    private static func mentionsError(_ text: String) -> Bool {
+        let lower = text.lowercased()
+        guard lower.contains("error") else { return false }
+        if lower.contains("no error") || lower.contains("0 error") || lower.contains("without error") { return false }
+        return lower.range(of: #"\berror(s|ed)?\b"#, options: .regularExpression) != nil
     }
 }

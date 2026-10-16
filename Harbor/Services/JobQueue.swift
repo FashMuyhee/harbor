@@ -16,6 +16,8 @@ final class Job: Identifiable {
         case ota
         /// A `--dry-run`. Read-only, so it starts immediately.
         case preview
+        /// Runs in the app itself (store API calls), not as a script; starts immediately.
+        case store
     }
 
     enum Status: String, Codable {
@@ -45,6 +47,8 @@ final class Job: Identifiable {
     private(set) var isRestored = false
 
     @ObservationIgnored var process: ScriptProcess?
+    /// For `.store` jobs: the in-app work, cancelled by Cancel.
+    @ObservationIgnored var task: Task<Void, Never>?
     @ObservationIgnored var environment: JobEnvironment?
     @ObservationIgnored private var logHandle: FileHandle?
 
@@ -271,6 +275,10 @@ final class JobQueue {
             job.status = .cancelled
             job.endedAt = .now
             schedule()
+        case .running where job.kind == .store:
+            job.status = .cancelling
+            job.append(.stderr, "── Cancelling ──")
+            job.task?.cancel()
         case .running:
             job.status = .cancelling
             job.append(.stderr, "── Cancelling: SIGTERM to the process group ──")
@@ -315,7 +323,7 @@ final class JobQueue {
         var waiting = false
         for job in jobs where job.status == .queued {
             switch job.kind {
-            case .preview:
+            case .preview, .store:
                 start(job)
             case .build:
                 if !waiting && !buildRunning && otaProjects.isEmpty {
@@ -334,6 +342,47 @@ final class JobQueue {
             }
         }
         // Every status change passes through here.
+        saveHistory()
+    }
+
+    /// Runs `work` in the app as a job with a log and history, alongside
+    /// anything else (store API calls don't touch the repo or the build).
+    @discardableResult
+    func runInApp(project: ProjectRef, title: String, summary: [String],
+                  work: @escaping @MainActor (_ log: @escaping @MainActor (String) -> Void) async throws -> Void) -> Job {
+        let job = Job(project: project, kind: .store, title: title, script: "harbor", args: summary)
+        job.status = .running
+        job.startedAt = .now
+        jobs.append(job)
+        job.openLog()
+        saveHistory()
+        job.task = Task { [weak self] in
+            do {
+                try await work { [weak job] line in job?.append(.stdout, line) }
+                try Task.checkCancellation()
+                self?.finishInApp(job, failure: nil)
+            } catch is CancellationError {
+                self?.finishInApp(job, failure: nil)
+            } catch {
+                job.append(.stderr, "✗ \(error.localizedDescription)")
+                self?.finishInApp(job, failure: error.localizedDescription)
+            }
+        }
+        return job
+    }
+
+    private func finishInApp(_ job: Job, failure: String?) {
+        job.task = nil
+        job.endedAt = .now
+        if job.status == .cancelling {
+            job.status = .cancelled
+        } else {
+            job.status = failure == nil ? .succeeded : .failed
+            job.failure = failure
+        }
+        job.append(.stderr, "── \(job.status.rawValue.capitalized) after \(Fmt.duration(job.duration ?? 0)) ──")
+        job.closeLog()
+        onFinish?(job)
         saveHistory()
     }
 

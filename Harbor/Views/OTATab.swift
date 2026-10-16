@@ -62,6 +62,7 @@ struct OTATab: View {
     @State private var candidates: [CandidateCommit] = []
     @State private var candidatesBase: String?
     @State private var candidatesError: String?
+    @State private var candidatesLoading = false
 
     private var args: [String] {
         var a = sourceArgs + ["--platform", platform, "--message", message.trimmingCharacters(in: .whitespacesAndNewlines)]
@@ -247,6 +248,11 @@ struct OTATab: View {
                 Text(candidatesError).font(.caption).foregroundStyle(.orange)
             } else if targets.isEmpty {
                 Text("Pick a version above.").font(.caption).foregroundStyle(.secondary)
+            } else if candidatesLoading {
+                HStack(spacing: 6) {
+                    ProgressView().controlSize(.mini)
+                    Text("Loading commits on main…").font(.caption).foregroundStyle(.secondary)
+                }
             } else if candidates.isEmpty {
                 Text("Main has no commits since that release.").font(.caption).foregroundStyle(.secondary)
             }
@@ -303,6 +309,8 @@ struct OTATab: View {
             candidates = []; candidatesBase = nil; candidatesError = nil
             return
         }
+        candidatesLoading = true
+        defer { candidatesLoading = false }
         do {
             candidates = try await CandidateCommit.load(repoPath: project.repoPath, since: "v\(version)", branch: "origin/main")
             candidatesBase = "v\(version)"

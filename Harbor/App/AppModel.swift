@@ -25,8 +25,12 @@ final class AppModel {
         }
         backfillIcons()
         jobs.onFinish = { [weak self] job in
-            guard let self, job.kind != .preview else { return }
-            Task { await self.status.refresh(job.project) }
+            guard let self else { return }
+            switch job.kind {
+            case .preview: break
+            case .store: Task { await self.store.refresh(job.project) }
+            case .build, .ota: Task { await self.status.refresh(job.project) }
+            }
         }
     }
 

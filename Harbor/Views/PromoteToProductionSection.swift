@@ -1,0 +1,228 @@
+import SwiftUI
+
+/// Release tab section: move a version that's already uploaded (TestFlight,
+/// a Play test track) to production. Check reads and validates; Promote acts.
+struct PromoteToProductionSection: View {
+    @Environment(AppModel.self) private var model
+    let project: Project
+
+    @State private var pickedVersion: String?
+    @State private var includeIOS = true
+    @State private var includePlay = true
+    @State private var iosBuild = ""
+    @State private var playCode = ""
+    @State private var fromTrack = "internal"
+    @State private var whatsNew = ""
+    @State private var releaseType = "AFTER_APPROVAL"
+    @State private var checkJobID: UUID?
+    @State private var checkedInputs: Inputs?
+    @State private var confirming = false
+
+    struct Inputs: Equatable {
+        var version: String, ios: Bool, play: Bool, iosBuild: String, playCode: String
+        var fromTrack: String, whatsNew: String, releaseType: String
+    }
+
+    private var versions: [String] { Array((model.status.reports[project.id]?.git.releasedVersions ?? []).prefix(4)) }
+    private var version: String? { pickedVersion ?? versions.first }
+
+    private var inputs: Inputs? {
+        guard let version else { return nil }
+        return Inputs(version: version, ios: includeIOS && project.supportsIOS, play: includePlay && project.supportsAndroid,
+                      iosBuild: iosBuild.trimmingCharacters(in: .whitespaces), playCode: playCode.trimmingCharacters(in: .whitespaces),
+                      fromTrack: fromTrack, whatsNew: whatsNew, releaseType: releaseType)
+    }
+
+    private var isValid: Bool {
+        guard let i = inputs, i.ios || i.play else { return false }
+        if i.ios && (i.iosBuild.isEmpty || i.whatsNew.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) { return false }
+        if i.play && i.playCode.isEmpty { return false }
+        return true
+    }
+
+    private var checkJob: Job? { model.jobs.job(id: checkJobID) }
+    private var checkIsCurrent: Bool { checkJob != nil && checkedInputs == inputs }
+    private var canPromote: Bool { isValid && checkIsCurrent && checkJob?.status == .succeeded }
+
+    var body: some View {
+        if versions.isEmpty {
+            Section("Promote to production") {
+                Text("No released versions yet. Release one to TestFlight / a Play test track first.").foregroundStyle(.secondary)
+            }
+        } else {
+            Section {
+                Picker("Version", selection: Binding(get: { version ?? "" }, set: { pickedVersion = $0 })) {
+                    ForEach(versions, id: \.self) { Text($0).tag($0) }
+                }
+            } header: {
+                Text("Promote to production")
+            } footer: {
+                Text("For a version already on TestFlight and a Play test track. Set up each store below, then Check and Promote both together.")
+            }
+
+            if project.supportsIOS { iosSection }
+            if project.supportsAndroid { playSection }
+
+            commonSection
+                .confirmationDialog("Promote \(version ?? "") to production?", isPresented: $confirming, titleVisibility: .visible) {
+                    Button("Promote") { run(commit: true) }
+                } message: {
+                    Text(summary)
+                }
+                .task(id: version) { fillDefaults() }
+        }
+    }
+
+    private var iosSection: some View {
+        Section {
+            Toggle("Submit for App Review", isOn: $includeIOS)
+            if includeIOS {
+                TextField("Build number", text: $iosBuild, prompt: Text("TestFlight build, e.g. 65"))
+                Picker("Release", selection: $releaseType) {
+                    Text("Automatically after approval").tag("AFTER_APPROVAL")
+                    Text("Manually, when I release it").tag("MANUAL")
+                }
+            }
+        } header: {
+            PlatformHeader(title: "App Store", systemImage: "apple.logo", included: includeIOS)
+        }
+    }
+
+    private var playSection: some View {
+        Section {
+            Toggle("Move to production at 100%", isOn: $includePlay)
+            if includePlay {
+                TextField("versionCode", text: $playCode, prompt: Text("e.g. 61"))
+                Picker("From track", selection: $fromTrack) {
+                    Text("Internal testing").tag("internal")
+                    Text("Closed testing (alpha)").tag("alpha")
+                    Text("Open testing (beta)").tag("beta")
+                }
+            }
+        } header: {
+            PlatformHeader(title: "Google Play", systemImage: "smartphone", included: includePlay)
+        }
+    }
+
+    private var commonSection: some View {
+        Section {
+            TextField("What's New", text: $whatsNew, prompt: Text("Release notes for both stores"), axis: .vertical)
+                .lineLimit(3...8)
+            HStack {
+                Button("Check", systemImage: "checklist") { run(commit: false) }
+                    .disabled(!isValid)
+                Spacer()
+                if checkJob != nil && !checkIsCurrent {
+                    Text("Options changed, check again.").font(.caption).foregroundStyle(.orange)
+                }
+                Button("Promote to Production…", systemImage: "arrow.up.circle.fill") { confirming = true }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(!canPromote)
+                    .opacity(canPromote ? 1 : 0.45)
+            }
+            if let job = checkJob {
+                HStack {
+                    JobStatusIcon(status: job.status)
+                    Text("Check").font(.callout.weight(.semibold))
+                    Spacer()
+                    Button("Open in Jobs") { model.showJob(job) }.buttonStyle(.link)
+                    Button("Clear") { checkJobID = nil; checkedInputs = nil }.buttonStyle(.link)
+                }
+                LogView(job: job).frame(minHeight: 140, maxHeight: 220)
+            }
+        } header: {
+            Text("Both stores")
+        } footer: {
+            Text("Check reads both stores and validates the Play change without committing it; Promote submits the App Store version for review and moves the Play release to production.")
+        }
+    }
+
+    private var summary: String {
+        guard let i = inputs else { return "" }
+        return [
+            i.ios ? "App Store: submit \(i.version) (\(i.iosBuild)) for review, release \(i.releaseType == "MANUAL" ? "manually" : "automatically after approval")." : nil,
+            i.play ? "Google Play: \(i.version) (\(i.playCode)) from \(i.fromTrack) to production at 100%." : nil,
+        ].compactMap(\.self).joined(separator: "\n")
+    }
+
+    /// Build numbers for the picked version: app.version.json when it's that
+    /// version, else the newest matching TestFlight build / Play release.
+    private func fillDefaults() {
+        guard let version else { return }
+        let store = model.store.snapshots[project.id]
+        if let local = LocalVersionFile.read(repoPath: project.repoPath), local.version == version {
+            iosBuild = local.iosBuildNumber
+            playCode = String(local.androidVersionCode)
+        } else {
+            iosBuild = store?.ios?.builds.first { $0.version == version }?.buildNumber ?? ""
+            playCode = store?.play?.first { $0.track == fromTrack }?.releases?
+                .first { $0.name?.contains(version) == true }?.versionCodes?.first ?? ""
+        }
+    }
+
+    private func run(commit: Bool) {
+        guard let i = inputs else { return }
+        let ref = project.ref
+        let ascAppID = project.ascAppID, package = project.androidPackage
+        let job = model.jobs.runInApp(
+            project: ref,
+            title: "\(commit ? "Promote" : "Check") \(i.version) to production",
+            summary: [commit ? "--promote" : "--check", i.version] + (i.ios ? ["--ios", i.iosBuild] : []) + (i.play ? ["--play", i.playCode] : [])
+        ) { log in
+            var failures: [String] = []
+            if i.ios {
+                do {
+                    guard let creds = ASCCredentials.load(ref.id) else { throw HarborError("No App Store Connect key in Settings.") }
+                    guard !ascAppID.isEmpty else { throw HarborError("No App Store Connect app ID in Settings.") }
+                    try await StorePromotion.submitAppStore(
+                        .init(appID: ascAppID, version: i.version, buildNumber: i.iosBuild, whatsNew: i.whatsNew, releaseType: i.releaseType),
+                        credentials: creds, commit: commit, log: log)
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch {
+                    log("✗ App Store: \(error.localizedDescription)")
+                    failures.append("App Store")
+                }
+            }
+            if i.play {
+                do {
+                    guard let account = PlayServiceAccount.load(ref.id) else { throw HarborError("No Play service account in Settings.") }
+                    try await StorePromotion.promotePlay(
+                        .init(packageName: package, versionCode: i.playCode, versionName: i.version, fromTrack: i.fromTrack, releaseNotes: i.whatsNew),
+                        account: account, commit: commit, log: log)
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch {
+                    log("✗ Google Play: \(error.localizedDescription)")
+                    failures.append("Google Play")
+                }
+            }
+            if !failures.isEmpty { throw HarborError("\(failures.joined(separator: " and ")) failed") }
+        }
+        if commit {
+            model.showJob(job)
+        } else {
+            checkJobID = job.id
+            checkedInputs = i
+        }
+    }
+}
+
+/// A store's section header in Promote to production: dims when that store is left out.
+private struct PlatformHeader: View {
+    let title: String
+    let systemImage: String
+    let included: Bool
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Label(title, systemImage: systemImage)
+            Spacer()
+            Text(included ? "Included" : "Skipped")
+                .font(.caption2.weight(.semibold))
+                .padding(.horizontal, 6).padding(.vertical, 2)
+                .background((included ? Color.accentColor : .secondary).opacity(0.15), in: .capsule)
+                .foregroundStyle(included ? Color.accentColor : .secondary)
+        }
+    }
+}
