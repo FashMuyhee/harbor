@@ -65,7 +65,7 @@ struct OverviewView: View {
                 ContentUnavailableView {
                     Label("No apps yet", systemImage: "shippingbox")
                 } description: {
-                    Text("Add an Expo app repo with scripts/status.sh, release.sh and ota.sh.")
+                    Text("Add an Expo app repo. If it uses EAS Update, Harbor adds its release scripts.")
                 } actions: {
                     Button("Add App…", action: addProject).buttonStyle(.borderedProminent)
                 }

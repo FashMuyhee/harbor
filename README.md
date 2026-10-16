@@ -87,7 +87,10 @@ get, even when Harbor is opened from Finder. If your version manager is only
 set up in `~/.zshrc`, add it to the **Shell prelude** in Settings (⌘,), then use
 **Check Login Shell** to confirm.
 
-### Scripts each app repo needs
+### Release scripts in the app repo
+
+Harbor drives each app through scripts that live in its repo, so CI can run
+them too:
 
 | Script | What Harbor uses it for |
 |---|---|
@@ -95,12 +98,22 @@ set up in `~/.zshrc`, add it to the **Shell prelude** in Settings (⌘,), then u
 | `scripts/release.sh` | Bump, tag, local build (`--dry-run`, `--yes`, `--no-submit`) |
 | `scripts/ota.sh` | Publish an OTA (`--current` or `--targets`, `--cherry-pick`) |
 | `scripts/ota-context.sh` | Commits and diff since the last OTA, for drafts and Ask Claude |
-| `scripts/promote.sh` | Promote `dev` to `main` |
+| `scripts/promote.sh` | Promote the dev branch to the base branch |
 
-Each script prints a final `RESULT_JSON:{...}` line and exits 0 only on
-success. The reference versions live in the pilot app repo (teleops-mobile).
-Copy them, together with `scripts/lib/harbor-common.sh`, and `app.version.json`
-as the single source for the version.
+You don't copy them. When you add an app that uses EAS Update (`expo-updates`),
+Harbor writes whichever are missing, plus `scripts/lib/harbor-common.sh`,
+`scripts/harbor.env` (branches, OTA channels, build profile and gitignored
+Firebase files, read from the repo's git, `eas.json` and app config) and
+`app.version.json` (seeded from `expo config`). It also adds `/build/` and
+`/.worktrees/` to `.gitignore`, and commits nothing. An app's **Settings** tab
+can add missing scripts later or replace them with the version bundled in
+Harbor.
+
+Harbor can't safely edit `app.config.ts` or `eas.json` for you; the Add App
+sheet lists what still needs changing.
+[docs/repo-scripts.md](docs/repo-scripts.md) has the details. Each script prints
+a final `RESULT_JSON:{...}` line (`status.sh` and `ota-context.sh` print plain
+JSON) and exits 0 only on success.
 
 ## Install
 
@@ -151,7 +164,10 @@ Open **Settings** (⌘,):
 
 Click **Add App** and choose the Expo repo folder. Harbor reads the app name,
 icon, bundle ID / package name and App Store app ID from `expo config` and
-`eas.json`. Then open the app's **Settings** tab and add:
+`eas.json`. If the app uses EAS Update and the release scripts are missing,
+Harbor writes them into the repo (see
+[Release scripts in the app repo](#release-scripts-in-the-app-repo)); review and
+commit them. Then open the app's **Settings** tab and add:
 - the App Store Connect key (key ID, issuer ID, `.p8` file)
 - the Google Play service account JSON
 

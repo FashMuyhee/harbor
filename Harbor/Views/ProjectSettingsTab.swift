@@ -67,6 +67,8 @@ struct ProjectSettingsTab: View {
                 Text("Stored in the Keychain. Jobs get it as a 0600 temp file that's deleted when the job ends.")
             }
 
+            ProjectScriptsSection(repoPath: project.repoPath)
+
             if let message {
                 Text(message).font(.callout).foregroundStyle(.secondary)
             }
@@ -165,6 +167,8 @@ struct AddProjectSheet: View {
     @State private var choosing = true
     @State private var detecting = false
     @State private var detected = DetectedProject()
+    @State private var writeScripts = true
+    @State private var addError: String?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -188,10 +192,16 @@ struct AddProjectSheet: View {
                         TextField("Android package", text: $detected.androidPackage)
                         TextField("App Store Connect app ID", text: $detected.ascAppID)
                     }
+                    if detected.scripts.usesUpdates {
+                        RepoScriptsSection(plan: detected.scripts, write: $writeScripts)
+                    }
                     if !detected.warnings.isEmpty {
                         Section {
                             ForEach(detected.warnings, id: \.self) { Label($0, systemImage: "exclamationmark.triangle").foregroundStyle(.orange) }
                         }
+                    }
+                    if let addError {
+                        Section { Label(addError, systemImage: "xmark.octagon").foregroundStyle(.red) }
                     }
                 }
             }
@@ -205,7 +215,7 @@ struct AddProjectSheet: View {
             }
             .padding()
         }
-        .frame(width: 520, height: 480)
+        .frame(width: 560, height: 600)
         .fileImporter(isPresented: $choosing, allowedContentTypes: [.folder]) { result in
             guard case .success(let url) = result else { return }
             repoURL = url
@@ -223,6 +233,10 @@ struct AddProjectSheet: View {
 
     private func add() {
         guard let repoURL else { return }
+        if writeScripts, detected.scripts.usesUpdates, !detected.scripts.missing.isEmpty {
+            do { try RepoScripts.install(detected.scripts, repoPath: repoURL.path) }
+            catch { addError = "Couldn't write the scripts: \(error.localizedDescription)"; return }
+        }
         let project = Project(name: detected.name, repoPath: repoURL.path, iosBundleID: detected.iosBundleID,
                               androidPackage: detected.androidPackage, ascAppID: detected.ascAppID,
                               supportsIOS: detected.ios, supportsAndroid: detected.android,
@@ -362,5 +376,90 @@ struct SettingsView: View {
             }
             checking = false
         }
+    }
+}
+
+/// What Harbor will write into a repo that uses EAS Update.
+struct RepoScriptsSection: View {
+    let plan: RepoScripts.Plan
+    @Binding var write: Bool
+
+    var body: some View {
+        Section {
+            if plan.missing.isEmpty {
+                Label("The release scripts are already in the repo.", systemImage: "checkmark.circle").foregroundStyle(.green)
+            } else {
+                Toggle("Add Harbor's release scripts to the repo", isOn: $write)
+                if write {
+                    Text(plan.missing.joined(separator: "\n")).font(.caption.monospaced()).foregroundStyle(.secondary)
+                    LabeledContent("Branches", value: "\(plan.settings.devBranch) → \(plan.settings.baseBranch)")
+                    LabeledContent("OTA channels", value: plan.settings.channels.joined(separator: ", "))
+                    LabeledContent("Build profile", value: plan.settings.buildProfile)
+                }
+            }
+            ForEach(plan.notes, id: \.self) { Label($0, systemImage: "info.circle").font(.caption).foregroundStyle(.secondary) }
+        } header: {
+            Text("Release scripts")
+        } footer: {
+            if write && !plan.missing.isEmpty {
+                Text("This app uses EAS Update. Harbor writes only missing files, adds /build/ and /.worktrees/ to .gitignore, and commits nothing. Settings go in scripts/harbor.env.")
+            }
+        }
+    }
+}
+
+/// Harbor's release scripts in an existing project's repo: add the missing
+/// ones, or replace all six with the version bundled in this Harbor.
+struct ProjectScriptsSection: View {
+    let repoPath: String
+    @State private var plan: RepoScripts.Plan?
+    @State private var confirmReplace = false
+    @State private var result: String?
+
+    var body: some View {
+        Section {
+            if let plan {
+                let present = RepoScripts.files.count - plan.missingScripts.count
+                LabeledContent("Scripts", value: "\(present) of \(RepoScripts.files.count) in the repo")
+                if !plan.missing.isEmpty {
+                    Text(plan.missing.joined(separator: "\n")).font(.caption.monospaced()).foregroundStyle(.secondary)
+                }
+                ForEach(plan.notes, id: \.self) { Label($0, systemImage: "info.circle").font(.caption).foregroundStyle(.secondary) }
+                if let result { Text(result).font(.caption).foregroundStyle(.secondary) }
+                HStack {
+                    Spacer()
+                    Button("Replace Scripts…") { confirmReplace = true }
+                    Button("Add Missing") { install(replace: false) }.disabled(plan.missing.isEmpty)
+                }
+            } else {
+                ProgressView("Checking the repo…").controlSize(.small)
+            }
+        } header: {
+            Text("Release scripts")
+        } footer: {
+            Text("Harbor runs scripts/status.sh, release.sh, ota.sh, ota-context.sh and promote.sh in the repo. Per-repo settings live in scripts/harbor.env. Nothing is committed.")
+        }
+        .task(id: repoPath) { await reload() }
+        .alert("Replace the scripts in this repo?", isPresented: $confirmReplace) {
+            Button("Replace", role: .destructive) { install(replace: true) }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("The six scripts under scripts/ are overwritten with Harbor's version; local edits to them are lost unless committed. scripts/harbor.env and app.version.json are kept.")
+        }
+    }
+
+    private func reload() async {
+        plan = await ProjectDetector.detect(repoPath: repoPath).scripts
+    }
+
+    private func install(replace: Bool) {
+        guard let plan else { return }
+        do {
+            let written = try RepoScripts.install(plan, repoPath: repoPath, replaceScripts: replace)
+            result = written.isEmpty ? "Nothing to write." : "Wrote \(written.joined(separator: ", ")). Review and commit them."
+        } catch {
+            result = error.localizedDescription
+        }
+        Task { await reload() }
     }
 }

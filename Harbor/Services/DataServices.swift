@@ -142,6 +142,8 @@ struct DetectedProject: Sendable {
     var ios = true
     var android = true
     var warnings: [String] = []
+    /// Harbor's release scripts for this repo (written on add when it uses EAS Update).
+    var scripts = RepoScripts.Plan()
 }
 
 enum ProjectDetector {
@@ -151,11 +153,13 @@ enum ProjectDetector {
         result.name = repo.lastPathComponent
 
         // `expo config` resolves app.config.ts exactly as EAS will.
+        var config: [String: Any]?
         do {
             let out = try await ScriptProcess.capture(command: "npx --no-install expo config --json --type public",
                                                       directory: repoPath, environment: JobEnvironment.base())
             if out.termination.succeeded, let start = out.stdout.firstIndex(of: "{"),
                let json = try JSONSerialization.jsonObject(with: Data(out.stdout[start...].utf8)) as? [String: Any] {
+                config = json
                 result.name = json["name"] as? String ?? result.name
                 result.slug = json["slug"] as? String ?? ""
                 result.iosBundleID = (json["ios"] as? [String: Any])?["bundleIdentifier"] as? String ?? ""
@@ -179,9 +183,12 @@ enum ProjectDetector {
             result.ascAppID = (ios["ascAppId"] as? String) ?? (ios["ascAppId"] as? Int).map(String.init) ?? ""
         }
 
-        for script in ["status.sh", "release.sh", "ota.sh"]
-        where !FileManager.default.isExecutableFile(atPath: repo.appending(path: "scripts/\(script)").path) {
-            result.warnings.append("scripts/\(script) is missing.")
+        result.scripts = await RepoScripts.plan(repoPath: repoPath, expoConfig: config)
+        if !result.scripts.usesUpdates {
+            for script in ["status.sh", "release.sh", "ota.sh"]
+            where !FileManager.default.isExecutableFile(atPath: repo.appending(path: "scripts/\(script)").path) {
+                result.warnings.append("scripts/\(script) is missing.")
+            }
         }
         return result
     }
