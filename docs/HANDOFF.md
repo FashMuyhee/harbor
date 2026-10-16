@@ -94,6 +94,18 @@ Verified: `status.sh` JSON is valid, including the error path (`EAS_BIN=false`);
 
 - `c7f0629 fix(release)`: TERM/INT now map to exit 143/130, so a cancelled run reports `ok:false` (found via Harbor's Cancel).
 
+### Phase 4 on teleops-mobile 🟡 written + dry-run/harness tested, committed locally, NOT pushed
+`a269766 chore(release): add scripts/ota.sh` (branch `chore/harbor-release-config`).
+- `--targets a,b` publishes from `release/<v>`; it never falls back to main. It uses whichever of local/origin is ahead (diverged = error), fast-forwards, cherry-picks with `-x` (abort on conflict), and pushes `release/<v>` if anything is unpushed.
+- `--current` / `--force-runtime` publish `origin/<--branch, default main>` from a detached `.worktrees/current`.
+- `eas update --branch <channel> --environment <channel>` (SDK 55+ requires `--environment`; override with `$OTA_EAS_ENVIRONMENT`). Channels map 1:1 to branches (production, preview, development).
+- Worktrees have no `.env*`, so `EXPO_PUBLIC_*` come from the EAS environment, like the store builds. The main checkout's `.env.local` would otherwise be inlined. Firebase plist/json are copied in.
+- Label = `<runtime>+ota.<max(groups on channel+runtime, highest existing N)+1>`, paged through `update:list`.
+- **Legacy commits** (before `app.version.json`, e.g. today's `origin/main` a865e08 and the 2.1.2 bump `9cf1156`): version and runtime are read from `version.config.js` (`RUNTIME_VERSION`). `--critical` and `--force-runtime` are refused there, because the old `app.config.ts` ignores `OTA_CRITICAL`/`RUNTIME_OVERRIDE`. The label goes in the message only.
+- `npm ci` (or yarn/pnpm) runs only when the lockfile hash changed (stamp in `node_modules/.harbor-lockfile-sha`).
+- Tested: all usage errors; missing branch; legacy vs modern release branch (temporary local branches, deleted afterwards); cherry-pick plan; force-runtime confirm via env; label `2.1.0+ota.3` on production. A real `--current --yes` run used an `EAS_BIN` wrapper that faked only `update`: worktree + `npm ci` + publish + RESULT_JSON all worked, and the rerun hit the dependency cache.
+- **Not done:** a real publish and the spec §7 device tests on `preview` (needs a preview build on devices). Bootstrapping `release/2.1.2` (decision E) is still open: Play production is on **2.1.1**, so the release branch that matters first may be `release/2.1.1`.
+
 ### Phases 5–6: Harbor macOS app 🟡 built, running, partly verified (git repo initialised here, committed locally)
 `~/Codes/personal/harbor` is now a git repo (no remote). The Xcode project is hand-written (`objectVersion 77`, **synchronized folder group**), so any file under `Harbor/` is compiled automatically and there's no need to edit the pbxproj. Build: `xcodebuild -project Harbor.xcodeproj -scheme Harbor -derivedDataPath build/DerivedData build`. Ad-hoc signed, no sandbox, no hardened runtime, Swift 6 + approachable concurrency, macOS 26.
 
