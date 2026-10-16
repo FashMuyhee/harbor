@@ -1,0 +1,194 @@
+# Harbor — Agent Handoff
+
+Last updated: 2026-10-16 (Phase 3 session). Read this first, then the spec, then the Phase 1 audit.
+
+| Doc | Path |
+|---|---|
+| Build spec (source of truth for scope) | `~/Downloads/harbor-spec.md` |
+| Phase 1 audit (repo findings, open decisions A–J) | `~/Codes/personal/harbor/docs/phase-1-audit.md` |
+| This handoff | `~/Codes/personal/harbor/docs/HANDOFF.md` |
+
+**Harbor** is a local-first release and OTA manager for Expo apps: a SwiftUI macOS app that runs shell scripts living in each app repo (`scripts/release.sh`, `ota.sh`, `status.sh`). The scripts hold all the release logic so GitHub Actions can run them unchanged later. Builds are local (`eas build --local`), submission uses `eas submit --path`.
+
+---
+
+## 1. Decisions already made (don't re-ask)
+
+From the user, answering spec §9:
+
+| Topic | Decision |
+|---|---|
+| Repos | `~/Codes/work/teleops-mobile` (**pilot**), `~/Codes/work/luckygridbet-mobile` (Phase 8). Other folders in `~/Codes/work` aren't Expo apps. |
+| Release base branch | **`main`** for both apps. The old flow released from `dev`; `main` has now been updated to match `dev` in both repos (see §2). |
+| Update-policy host | **Firebase Remote Config** |
+| Play track | **production, 100%** (no staged rollout) |
+| `release/*` branches and tags | **Pushed to remote** |
+| Min macOS for Harbor | **macOS 26**, so SwiftData is fine |
+| Repo layout | Work directly in the real repo folder. **Don't create sibling worktrees/copies** of an app repo; the user didn't want that. Temporary worktrees are only for `ota.sh` under the repo's gitignored `.worktrees/`, per spec 4.5. |
+
+Facts that differ from the spec:
+- Both apps are on **Expo SDK 58**, not 53.
+- The Harbor app folder `~/Codes/personal/harbor` is a local git repo (no remote) with the Xcode project; see §2 Phases 5–6.
+
+---
+
+## 2. Done so far
+
+### Phase 1: audit ✅
+Written to `docs/phase-1-audit.md`. Read it; it has the details on the existing update code.
+
+### Git: main brought up to date with dev (both repos) ✅ pushed
+- **teleops-mobile:** `main` fast-forwarded `0899064 → a865e08` (== `dev`). Remote: `github.com/jmosesx86/teleops-mobile`.
+- **luckygridbet-mobile:** `dev` merged into `main` with a regular merge commit `235eced5`, matching how that repo has always updated main (a long run of `Merge branch 'dev'` commits). There was no force-push. Its `main` has an older second root history, so a fast-forward was impossible; the only content on main that isn't on dev is `README.md`. Remote: `gitlab.com/luckygrid/luckygridbet-mobile`.
+
+### Phase 2 on teleops-mobile ✅ committed locally, NOT pushed
+Working copy: `~/Codes/work/teleops-mobile`, checked out on **`chore/harbor-release-config`**:
+
+```
+f4fcc2d chore(release): move versioning to app.version.json and add status.sh   ← Harbor Phase 2
+c2b6bfc chore(deps): move to Expo SDK 58 stable and align dependencies          ← user's SDK work (branch chore/expo-sdk-58-stable)
+a865e08 fix(profile): ...                                                        ← main / dev
+```
+
+Neither `chore/expo-sdk-58-stable` nor `chore/harbor-release-config` is pushed, and `main` is still at `a865e08`. **The user hasn't yet approved pushing or fast-forwarding main.** Ask before doing it.
+
+What `f4fcc2d` changed:
+- **`app.version.json`** (new) is the single version source: `{"version":"2.1.2","iosBuildNumber":"65","androidVersionCode":61}`. Scripts edit it with `jq`.
+- **`version.config.js` / `.d.ts`** now only read `app.version.json` and export `VERSION`, `IOS_BUILD_NUMBER`, `ANDROID_VERSION_CODE`. `RUNTIME_VERSION` was removed.
+- **`app.config.ts`**:
+  - `runtimeVersion: RUNTIME_OVERRIDE ?? { policy: 'appVersion' }`
+  - `extra.otaCritical = OTA_CRITICAL === 'true'`
+  - `extra.otaLabel` is **only added when `OTA_LABEL` is set**. ⚠️ Expo's config serializer turns `null` into `{}`, so `?? null` (as in the spec) would ship a truthy `{}` label. App code must read `extra.otaLabel ?? null`.
+- **`eas.json`**:
+  - `cli.appVersionSource: "local"`; `autoIncrement` removed from production.
+  - Submit fields use env interpolation. eas-cli expands `$VAR` only in `serviceAccountKeyPath`, `ascApiKeyPath`, `ascApiKeyId`, `ascApiKeyIssuerId`. The variables are:
+    - iOS: `$EXPO_ASC_API_KEY_PATH`, `$EXPO_ASC_KEY_ID`, `$EXPO_ASC_ISSUER_ID`, plus the existing `ascAppId: 6740001569`
+    - Android: `$GOOGLE_SERVICE_ACCOUNT_KEY_PATH`, `track: production`
+  - So `npm run submit:*` now needs these env vars. The Play key exists locally at `./tele-ops-app-service-account.json` (gitignored). There's **no ASC `.p8` key on disk yet**.
+- **`.gitignore`** gained `/build/`, `/.worktrees/`, `/.secrets/`.
+- **`scripts/status.sh`** (new, read-only):
+  - Usage: `scripts/status.sh [--limit N] [--no-eas] [--pretty]`.
+  - Outputs a single JSON document (`schema: 1`) with `local`, `git` (branch, head, dirty, `v*` tags, merged local/remote `release/*` branches), and `eas.builds` + `eas.updates` (grouped channel → runtime → updates).
+  - EAS failures become `{"error": "..."}` instead of failing the script.
+  - It runs EAS calls in parallel. `update:list --json` has no timestamps (the age is only in the message text, e.g. `(6 days ago by x)`), so it parses `age`/`actor` and calls `update:view` only for the newest group per channel to get the exact `createdAt`. It also parses `label` from messages shaped `<x.y.z+ota.N> — <msg>`.
+  - About 12 s with EAS, under 1 s with `--no-eas`.
+  - Written for **bash 3.2** (macOS `/bin/bash`): no `mapfile` or associative arrays, and `${ARR[@]+"${ARR[@]}"}` for possibly empty arrays.
+  - EAS binary: `$EAS_BIN`, else `eas`, else `npx --yes eas-cli`.
+
+Verified: `status.sh` JSON is valid, including the error path (`EAS_BIN=false`); `npx expo config` resolves version/build numbers/runtime policy and the OTA env vars; `tsc` shows no errors in the changed files.
+
+**Live Play (read by Harbor 2026-10-16):** production + beta = 2.1.1 (58).
+
+**Build numbers:** before switching to local versioning, EAS remote counters were iOS **64** / Android **60** and local is **65 / 61**, so local is ahead and nothing is lost. The latest EAS *cloud* production builds are 2.1.0 (iOS 62 / Android 57); 2.1.1 and 2.1.2 were built some other way. **Which build is actually live in each store is unconfirmed.**
+
+### Phase 3 on teleops-mobile 🟡 written + dry-run tested, committed locally, NOT pushed
+`aec1685 chore(release): add scripts/release.sh` on top of `f4fcc2d` (same branch `chore/harbor-release-config`).
+- `scripts/release.sh [--bump p|m|M | --version X.Y.Z] [--platform] [--track production|internal] [--branch] [--no-submit] [--no-push] [--dry-run] [--yes]`.
+- `--no-push` (not in spec) keeps commit/tag/branch local, for testing without touching `origin/main`.
+- `--track internal` → submit profile **`internal`** added to `eas.json` (`extends: production`, android `track: internal`). `eas submit` has no `--track` flag; eas-json merges extends per platform (`{...base, ...update}`), so iOS inherits unchanged and lands in TestFlight either way.
+- Preflight collects every problem before stopping; in `--dry-run` it prints them and the full plan, then exits 1 with `ok:false`. Also guards the new build number against the last EAS cloud build (iOS 62 / Android 57 today), and requires `--yes` when stdin isn't a TTY (Harbor must pass it after its own confirmation).
+- `RESULT_JSON` is printed by an EXIT trap, so it appears on failure too: `{ok, error ("failed during <stage>"), dryRun, previousVersion, version, iosBuildNumber, androidVersionCode, platforms, track, branch, commit, pushed, tag, releaseBranch, artifacts{ios,android}, submit{ios,android: submitted|failed|skipped|declined|dry-run}, preflightProblems[], durationSec}`. Argument errors (exit 2) happen before the trap and print no RESULT_JSON.
+- `.easignore` now excludes `/.worktrees/`, `/.secrets/`, `*.p8`, `*.aab/ipa/apk`, the Play key JSON. (EAS uses `.easignore` *instead of* `.gitignore`; Firebase plist/json are deliberately still shipped.)
+- Builds run all platforms first, then one confirmation, then submits. A failed build exits with the rebuild command; the tag stays.
+- **Not yet done:** real run. Needs the user's go-ahead because even `--no-submit` pushes to `main` unless `--no-push`. Suggested: `scripts/release.sh --platform android --no-submit --no-push` from a clean `main` that includes these commits; then `--track internal`. iOS submit still blocked on an ASC `.p8` key.
+
+- `c7f0629 fix(release)`: TERM/INT now map to exit 143/130, so a cancelled run reports `ok:false` (found via Harbor's Cancel).
+
+### Phases 5–6: Harbor macOS app 🟡 built, running, partly verified (git repo initialised here, committed locally)
+`~/Codes/personal/harbor` is now a git repo (no remote). The Xcode project is hand-written (`objectVersion 77`, **synchronized folder group**), so any file under `Harbor/` is compiled automatically and there's no need to edit the pbxproj. Build: `xcodebuild -project Harbor.xcodeproj -scheme Harbor -derivedDataPath build/DerivedData build`. Ad-hoc signed, no sandbox, no hardened runtime, Swift 6 + approachable concurrency, macOS 26.
+
+Layout:
+- `Services/ScriptProcess.swift`: `posix_spawn` of `/bin/zsh -lc "<prelude>\ncd <repo> && <cmd>"` in a **new process group**. Cancel = SIGTERM to `-pid`, SIGKILL after 10 s. Line streaming via reader threads; `\r` splits progress lines.
+- `Services/Secrets.swift`: Keychain (service `com.fashmuyhee.Harbor`, **per-project** accounts `project.<uuid>.{ascKeyID,ascIssuerID,ascPrivateKey,playServiceAccount}`, global `global.expoToken`). `JobEnvironment` passes a **whitelisted** env (HOME/USER/LANG/TMPDIR…, PATH=/usr/bin:/bin…) so Finder and Xcode launches behave the same. It writes 0600 key files in a 0700 temp dir, deleted at job end, and builds a `Redactor`.
+- `Services/JobQueue.swift`: FIFO. `build` is exclusive; `ota` waits for no build and no other OTA for the same project; `preview` (dry-run) starts immediately. Whatever waits blocks the jobs behind it. Logs go to `~/Library/Application Support/Harbor/Logs/*.log` (0600). The job list itself is in memory only.
+- `Services/JWT.swift` + `StoreClients.swift`: ASC ES256 (CryptoKit), Play RS256 (`SecKeyCreateSignature`, after unwrapping PKCS#8 → PKCS#1 with a tiny DER reader). Play: `edits.insert → tracks.list → edits.delete`.
+- `Services/DataServices.swift`: `StatusService` (status.sh), `StoreService`, `ProjectDetector` (`npx --no-install expo config --json --type public` + `eas.json` ascAppId). Data is cached as JSON on the SwiftData `Project` and auto-refreshed every 5 min, skipping projects with an active job.
+- Views: Overview cards, Status/Release/OTA/Settings tabs, Jobs (log, Cancel, Copy, Show log file), Settings (EXPO_TOKEN, **shell prelude**, "Check Login Shell").
+- Release/OTA flow: Preview (`--dry-run`) must succeed with the *same* args before Run is enabled; Run asks for confirmation, then passes `--yes`. Play track defaults to **internal** in the UI.
+- **Phase 4 interface Harbor already assumes:** `ota.sh --targets a,b | --current --platform --channel --message [--critical] [--rollout N] [--cherry-pick a,b] [--force-runtime] [--dry-run] [--yes]`. For `--force-runtime` without a TTY, the typed confirmation arrives in env **`OTA_FORCE_RUNTIME_CONFIRM`** (must equal the comma-joined targets). It must print `RESULT_JSON:` and exit 0 only on success.
+
+Verified by driving the app (launched with `open`, i.e. Finder-like env):
+- Add Project detection (teleOps, bundle/package `teleOps.siatech.com`, ASC app ID).
+- Status tab from a real status.sh run; persistence across relaunch.
+- Play key import into the Keychain → **live Play data: production 58 (2.1.1), beta 2.1.1 (58)**. This answers "what's live on Play": 2.1.1, not 2.1.2.
+- Release preview with parsed problems, Run kept disabled.
+- Log has no secrets and is 0600; temp key dir removed.
+- Cancel kills the whole tree, with no orphans.
+
+Found and fixed: the Finder-launch PATH has no `npx`/`eas`, because fnm only lives in `~/.zshrc` and there's no `~/.zprofile`. Harbor's default shell prelude is `command -v fnm … && eval "$(fnm env --shell zsh)"`, which is editable in Settings. Decision B (moving it into `~/.zprofile`) is still the user's call.
+
+**Not verified:** the ASC client (no `.p8` yet); serial build queue with real builds; OTA tab (needs ota.sh); a real release run. No app icon. The job history isn't persisted.
+
+---
+
+## 3. Current state of the machine
+
+| Item | State |
+|---|---|
+| Xcode 27.0, CocoaPods, fastlane, JDK 17, jq | ✅ |
+| `eas-cli` | ❌ not installed globally; `npx -y eas-cli@latest` works (v25.0.0) and is logged in as `fashmuyhee` (also Admin on `soft-structures`, which owns both apps) |
+| Android SDK | at `~/Library/Android/sdk`, but **`ANDROID_HOME` unset** in `zsh -lc` |
+| Node in login shell | `zsh -lc` resolves `/opt/homebrew/bin/node`; the user's terminal uses **fnm** (initialised in `.zshrc`, which `-l` doesn't read). Matters for spec 5.3. |
+| teleops git | no `v*` tags, no `release/*` branches yet |
+| luckygrid working copy | on `sdk-update`, with uncommitted `package.json`/`package-lock.json` changes (not ours) and an untracked, not-gitignored `lucky-grid-production.aab` at the root. Don't touch it. |
+
+---
+
+## 4. Open decisions (ask the user; see the audit's table for detail)
+
+| # | Question | Recommendation |
+|---|---|---|
+| — | Push `chore/expo-sdk-58-stable` + `chore/harbor-release-config` and fast-forward `main` to `aec1685`? | Yes, but get explicit approval |
+| A | Install `eas-cli` globally, or add it as a devDependency? | devDependency (pinned, CI-friendly); scripts already fall back to npx |
+| B | PATH for Harbor's login shell | Move `fnm env` + `export ANDROID_HOME=~/Library/Android/sdk` into `~/.zprofile` |
+| C | The spec's `staging` channel | Reuse the existing **`preview`** profile/channel |
+| E | Bootstrap tag `v2.1.2` + `release/2.1.2` | At the commit that produced the live 2.1.2 binaries. The bump commit was `9cf1156` (on dev history); confirm with the user what's live first |
+| G | Policy storage | One dedicated Firebase project for both apps; the apps read Remote Config via the **REST fetch** endpoint from JS (no native dep, no rebuild); Harbor writes it with a service-account RS256 JWT (the same signer it needs for Play) |
+| H | Critical OTA: boolean `otaCritical` (spec) vs counter | Adopt luckygrid's **`otaCriticalIndex` counter** for both apps (a device that skipped a critical update still treats later ones as critical). Phase 2 shipped the boolean per spec; switching is a small change |
+| I | teleops' existing `UpdateGate` blocks on **every** OTA; the spec wants blocking only for critical | Confirm this behaviour change |
+| J | teleops has no analytics SDK for the OTA label | Skip analytics for teleops or pick an SDK; luckygrid has Sentry |
+
+---
+
+## 5. What's next
+
+### Phase 3: `scripts/release.sh` in teleops-mobile (written; see §2; real-run testing pending)
+Spec §4.4. Notes specific to this repo:
+- **Preflight:**
+  - Clean tree, on `main` (allow override via `--branch` / `RELEASE_BRANCH`), up to date with `origin/main`.
+  - Tools: Xcode, `pod`, `fastlane`, Android SDK (`ANDROID_HOME` or `~/Library/Android/sdk`), JDK 17, eas-cli + `eas whoami`.
+  - Submit env vars present (unless `--no-submit`). Default `GOOGLE_SERVICE_ACCOUNT_KEY_PATH` to `./tele-ops-app-service-account.json` if it's unset and the file exists.
+- **Bump:** `jq` on `app.version.json`. `iosBuildNumber` +1 (string), `androidVersionCode` +1 (int), never decrease. Consider guarding against the EAS remote counter / ASC max build too.
+- **Git:**
+  - Commit `chore(release): vX.Y.Z`, tag `vX.Y.Z`, branch `release/X.Y.Z`, push all three.
+  - On build failure after the commit, leave the tag and print what happened. No rollback.
+- **Build:**
+  - `eas build --local --profile production --platform <p> --output build/<p>-X.Y.Z.<ipa|aab> --non-interactive`.
+  - Firebase files `google-services.json` / `GoogleService-Info.plist` are gitignored but present locally; `app.config.ts` only registers Firebase when both exist.
+  - The production profile uses the `production` EAS environment (env vars like `APPLE_TEAM_ID`, `EXPO_PUBLIC_*`).
+- **Submit:** `eas submit --platform <p> --profile production --path <artifact> --non-interactive`. Confirm first unless `--yes`.
+- **Output:** a final line `RESULT_JSON:{version, iosBuildNumber, androidVersionCode, artifacts, submit, durationSec}`.
+- **`--dry-run`:** prints every command and changes nothing.
+- Match `status.sh` style: bash 3.2-safe, `set -euo pipefail`, logs to stderr, `EAS_BIN` resolution.
+- **Testing (spec §7):** dry-run first, then a real run with `--no-submit`. Only then submit, to **TestFlight / Play internal**. Note that `eas.json` track is `production`, so pass `--track internal` for testing. Never test on production users.
+
+### Then
+- **Phase 4:** `scripts/ota.sh` (spec 4.5). Worktrees in `.worktrees/release-<v>`; label `<v>+ota.<n>` where n = count from `eas update:list --branch <channel> --runtime-version <v> --json` + 1; `--force-runtime` sets `RUNTIME_OVERRIDE` and requires typing the version. Test on the `preview` channel (decision C).
+- **Phase 5–6:** the Harbor macOS app in `~/Codes/personal/harbor` (Xcode project `Harbor`, target `Harbor`, macOS 26, SwiftData):
+  - Registry, status (parse `status.sh` JSON), ASC API (ES256 via CryptoKit), Play API (RS256 via `SecKeyCreateSignature`; `edits.insert` → `tracks.list` → `edits.delete`).
+  - Job queue: one native build at a time; OTAs only while no build is running; SIGTERM the process group on cancel.
+  - Keychain secrets passed as env vars, with temp key files `0600`, redacted in logs.
+  - Run scripts via `/bin/zsh -lc` (see decision B).
+- **Phase 7:** update policy plus app-side changes. **Extend** teleops' existing `src/features/updates/` (`store-update-check.ts`, `UpdateGate`, `useAppBoot` 2.5 s → 4 s, snooze 24 h → 3 days). Don't replace it. Guardrail: never raise `minSupported` above a version live in that store.
+- **Phase 8:** luckygrid.
+  - Its version is a literal `"0.1.0"` in `app.config.ts` and it already uses `runtimeVersion: appVersion` + `otaCriticalIndex`.
+  - Its store-update check exists only on the unmerged `feat/store-update` branch.
+  - It has no Firebase and no iOS submit config.
+
+---
+
+## 6. Ground rules the user expects
+- Ask before pushing, force-anything, or changing a remote `main`. Fast-forwards and normal merges are preferred, never history rewrites on shared branches.
+- Don't touch uncommitted work in the user's checkouts.
+- Don't commit secrets: `*.p8` and the service-account JSONs are gitignored; keep it that way.
+- Commit message trailer: `Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>`.

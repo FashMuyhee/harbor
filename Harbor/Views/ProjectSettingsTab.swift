@@ -1,0 +1,294 @@
+import SwiftUI
+import UniformTypeIdentifiers
+
+struct ProjectSettingsTab: View {
+    @Environment(AppModel.self) private var model
+    @Bindable var project: Project
+
+    @State private var ascKeyID = ""
+    @State private var ascIssuerID = ""
+    @State private var hasP8 = false
+    @State private var playEmail: String?
+    /// Kept separate from `showImporter`: the importer clears its isPresented
+    /// binding before calling the completion handler, which still needs the kind.
+    @State private var importKind: ImportKind = .p8
+    @State private var showImporter = false
+    @State private var message: String?
+    @State private var confirmRemove = false
+
+    enum ImportKind { case p8, play }
+
+    var body: some View {
+        Form {
+            Section("App") {
+                TextField("Name", text: $project.name)
+                LabeledContent("Repo", value: project.displayPath)
+                Toggle("iOS", isOn: $project.supportsIOS)
+                Toggle("Android", isOn: $project.supportsAndroid)
+                TextField("iOS bundle ID", text: $project.iosBundleID)
+                TextField("Android package", text: $project.androidPackage)
+                TextField("App Store Connect app ID", text: $project.ascAppID, prompt: Text("e.g. 6740001569"))
+                TextField("Update-policy key", text: $project.policyKey, prompt: Text("Remote Config parameter (Phase 7)"))
+            }
+
+            Section {
+                TextField("Key ID", text: $ascKeyID)
+                TextField("Issuer ID", text: $ascIssuerID)
+                LabeledContent("Private key (.p8)") {
+                    HStack {
+                        Text(hasP8 ? "Stored in Keychain" : "Not set").foregroundStyle(hasP8 ? Color.green : Color.secondary)
+                        Button("Import…") { importKind = .p8; showImporter = true }
+                        if hasP8 { Button("Remove", role: .destructive) { remove(.ascPrivateKey) } }
+                    }
+                }
+                HStack {
+                    Spacer()
+                    Button("Save Key IDs") { saveASCIDs() }
+                }
+            } header: {
+                Text("App Store Connect API key")
+            } footer: {
+                Text("Used to read live App Store data and passed to eas submit. Create one under Users and Access → Integrations (App Manager role).")
+            }
+
+            Section {
+                LabeledContent("Service account") {
+                    HStack {
+                        Text(playEmail ?? "Not set").foregroundStyle(playEmail == nil ? Color.secondary : Color.green).lineLimit(1)
+                        Button("Import JSON…") { importKind = .play; showImporter = true }
+                        if playEmail != nil { Button("Remove", role: .destructive) { remove(.playServiceAccount) } }
+                    }
+                }
+            } header: {
+                Text("Google Play service account")
+            } footer: {
+                Text("Stored in the Keychain. Jobs get it as a 0600 temp file that's deleted when the job ends.")
+            }
+
+            if let message {
+                Text(message).font(.callout).foregroundStyle(.secondary)
+            }
+
+            Section {
+                Button("Remove Project…", role: .destructive) { confirmRemove = true }
+            } footer: {
+                Text("Removes it from Harbor and deletes its keys from the Keychain. The repo isn't touched.")
+            }
+        }
+        .formStyle(.grouped)
+        .onAppear(perform: loadSecrets)
+        .onChange(of: project.ascAppID) { Task { await model.store.refresh(project.ref) } }
+        .fileImporter(isPresented: $showImporter,
+                      allowedContentTypes: importKind == .play ? [.json] : [.data, .item]) { result in
+            handleImport(result)
+        }
+        .confirmationDialog("Remove \(project.name) from Harbor?", isPresented: $confirmRemove) {
+            Button("Remove", role: .destructive) { model.removeProject(project) }
+        }
+    }
+
+    private func loadSecrets() {
+        ascKeyID = Secret.ascKeyID.read(project.id) ?? ""
+        ascIssuerID = Secret.ascIssuerID.read(project.id) ?? ""
+        hasP8 = Secret.ascPrivateKey.read(project.id) != nil
+        playEmail = PlayServiceAccount.load(project.id)?.client_email
+    }
+
+    private func saveASCIDs() {
+        do {
+            try Secret.ascKeyID.write(ascKeyID.trimmingCharacters(in: .whitespaces), project.id)
+            try Secret.ascIssuerID.write(ascIssuerID.trimmingCharacters(in: .whitespaces), project.id)
+            message = "Saved."
+            Task { await model.store.refresh(project.ref) }
+        } catch {
+            message = error.localizedDescription
+        }
+    }
+
+    private func remove(_ secret: Secret) {
+        try? secret.write(nil, project.id)
+        loadSecrets()
+    }
+
+    private func handleImport(_ result: Result<URL, Error>) {
+        let kind = importKind
+        do {
+            let url = try result.get()
+            let access = url.startAccessingSecurityScopedResource()
+            defer { if access { url.stopAccessingSecurityScopedResource() } }
+            let text = try String(contentsOf: url, encoding: .utf8)
+            switch kind {
+            case .p8:
+                guard text.contains("BEGIN PRIVATE KEY") else { throw HarborError("That isn't a .p8 private key.") }
+                _ = try JWT.es256(keyID: "check", claims: [:], p8PEM: text)
+                try Secret.ascPrivateKey.write(text, project.id)
+                // Apple names the file AuthKey_<KEYID>.p8.
+                let name = url.deletingPathExtension().lastPathComponent
+                if ascKeyID.isEmpty, name.hasPrefix("AuthKey_") {
+                    ascKeyID = String(name.dropFirst("AuthKey_".count))
+                    try Secret.ascKeyID.write(ascKeyID, project.id)
+                }
+                message = "Imported the .p8 key. You can delete the downloaded file now."
+            case .play:
+                let account = try PlayServiceAccount.parse(text)
+                _ = try JWT.rs256(claims: ["check": true], privateKeyPEM: account.private_key)
+                try Secret.playServiceAccount.write(text, project.id)
+                message = "Imported \(account.client_email)."
+            }
+            loadSecrets()
+            Task { await model.store.refresh(project.ref) }
+        } catch {
+            message = error.localizedDescription
+        }
+    }
+}
+
+struct AddProjectSheet: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var repoURL: URL?
+    @State private var choosing = true
+    @State private var detecting = false
+    @State private var detected = DetectedProject()
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Form {
+                Section {
+                    LabeledContent("Repo") {
+                        HStack {
+                            Text(repoURL.map { ($0.path as NSString).abbreviatingWithTildeInPath } ?? "None").lineLimit(1).truncationMode(.middle)
+                            Button("Choose…") { choosing = true }
+                        }
+                    }
+                }
+                if detecting {
+                    ProgressView("Reading app config (npx expo config)…").controlSize(.small)
+                } else if repoURL != nil {
+                    Section("Detected (editable)") {
+                        TextField("Name", text: $detected.name)
+                        Toggle("iOS", isOn: $detected.ios)
+                        Toggle("Android", isOn: $detected.android)
+                        TextField("iOS bundle ID", text: $detected.iosBundleID)
+                        TextField("Android package", text: $detected.androidPackage)
+                        TextField("App Store Connect app ID", text: $detected.ascAppID)
+                    }
+                    if !detected.warnings.isEmpty {
+                        Section {
+                            ForEach(detected.warnings, id: \.self) { Label($0, systemImage: "exclamationmark.triangle").foregroundStyle(.orange) }
+                        }
+                    }
+                }
+            }
+            .formStyle(.grouped)
+            HStack {
+                Spacer()
+                Button("Cancel", role: .cancel) { dismiss() }.keyboardShortcut(.cancelAction)
+                Button("Add Project") { add() }
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(repoURL == nil || detecting || detected.name.isEmpty)
+            }
+            .padding()
+        }
+        .frame(width: 520, height: 480)
+        .fileImporter(isPresented: $choosing, allowedContentTypes: [.folder]) { result in
+            guard case .success(let url) = result else { return }
+            repoURL = url
+            detect(url)
+        }
+    }
+
+    private func detect(_ url: URL) {
+        detecting = true
+        Task {
+            detected = await ProjectDetector.detect(repoPath: url.path)
+            detecting = false
+        }
+    }
+
+    private func add() {
+        guard let repoURL else { return }
+        let project = Project(name: detected.name, repoPath: repoURL.path, iosBundleID: detected.iosBundleID,
+                              androidPackage: detected.androidPackage, ascAppID: detected.ascAppID,
+                              supportsIOS: detected.ios, supportsAndroid: detected.android,
+                              policyKey: detected.slug.isEmpty ? "" : "update_policy_\(detected.slug.replacingOccurrences(of: "-", with: "_"))")
+        model.addProject(project)
+        dismiss()
+    }
+}
+
+struct SettingsView: View {
+    @AppStorage(Shell.preludeKey) private var prelude = Shell.defaultPrelude
+    @State private var expoToken = ""
+    @State private var hasToken = false
+    @State private var shellOutput = ""
+    @State private var checking = false
+
+    var body: some View {
+        Form {
+            Section {
+                SecureField("EXPO_TOKEN", text: $expoToken, prompt: Text(hasToken ? "Stored in Keychain" : "Optional"))
+                HStack {
+                    Spacer()
+                    if hasToken {
+                        Button("Remove", role: .destructive) {
+                            Keychain.delete(Secret.expoTokenAccount)
+                            hasToken = false
+                        }
+                    }
+                    Button("Save") {
+                        try? Keychain.write(Data(expoToken.utf8), account: Secret.expoTokenAccount)
+                        expoToken = ""
+                        hasToken = Secret.expoToken != nil
+                    }
+                    .disabled(expoToken.isEmpty)
+                }
+            } header: {
+                Text("Expo")
+            } footer: {
+                Text("Without a token, eas-cli uses the account you're logged into in the terminal.")
+            }
+
+            Section {
+                TextEditor(text: $prelude)
+                    .font(.caption.monospaced())
+                    .frame(height: 54)
+                HStack {
+                    Spacer()
+                    Button("Reset to Default") { prelude = Shell.defaultPrelude }
+                        .disabled(prelude == Shell.defaultPrelude)
+                }
+            } header: {
+                Text("Shell prelude")
+            } footer: {
+                Text("Runs before every script, e.g. to load a Node version manager that ~/.zprofile doesn't set up.")
+            }
+
+            Section {
+                Button(checking ? "Checking…" : "Check Login Shell") { checkShell() }.disabled(checking)
+                if !shellOutput.isEmpty {
+                    Text(shellOutput).font(.caption.monospaced()).textSelection(.enabled)
+                }
+            } header: {
+                Text("Scripts run with /bin/zsh -lc")
+            } footer: {
+                Text("GUI apps don't inherit your terminal's PATH. Tools must resolve from ~/.zprofile, not only ~/.zshrc.")
+            }
+        }
+        .formStyle(.grouped)
+        .frame(width: 520)
+        .onAppear { hasToken = Secret.expoToken != nil }
+    }
+
+    private func checkShell() {
+        checking = true
+        Task {
+            let command = "for t in node npx eas jq git pod fastlane java; do printf '%-9s %s\\n' $t \"$(command -v $t || echo MISSING)\"; done; echo \"ANDROID_HOME=${ANDROID_HOME:-unset}\""
+            if let out = try? await ScriptProcess.capture(command: command, directory: NSHomeDirectory(), environment: JobEnvironment.base()) {
+                shellOutput = out.stdout + (out.stderr.isEmpty ? "" : "\n" + out.stderr)
+            }
+            checking = false
+        }
+    }
+}
