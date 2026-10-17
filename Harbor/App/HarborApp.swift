@@ -8,6 +8,7 @@ struct HarborApp: App {
     @State private var model: AppModel
 
     init() {
+        BundledFonts.register()
         let container: ModelContainer
         do {
             container = try ModelContainer(for: Project.self)
@@ -21,7 +22,8 @@ struct HarborApp: App {
         WindowGroup("Harbor", id: "main") {
             RootView()
                 .environment(model)
-                .frame(minWidth: 980, minHeight: 620)
+                .font(.geist(.body))
+                .frame(minWidth: 1040, minHeight: 680)
                 .onAppear { appDelegate.model = model }
         }
         .modelContainer(model.container)
@@ -35,6 +37,7 @@ struct HarborApp: App {
         Settings {
             SettingsView()
                 .environment(model)
+                .font(.geist(.body))
         }
     }
 }

@@ -8,21 +8,20 @@ struct JobsView: View {
         @Bindable var model = model
         HSplitView {
             List(selection: $model.selectedJobID) {
-                ForEach(model.jobs.jobs.reversed()) { job in
-                    JobRow(job: job).tag(job.id)
-                        .contextMenu {
-                            if job.status.isActive {
-                                Button("Cancel", role: .destructive) { model.jobs.cancel(job) }
-                            } else {
-                                Button("Remove from History") { model.jobs.remove(job) }
-                            }
-                        }
+                let active = model.jobs.jobs.reversed().filter(\.status.isActive)
+                let finished = model.jobs.jobs.reversed().filter { !$0.status.isActive }
+                if !active.isEmpty {
+                    Section("Running and queued") { rows(active) }
+                }
+                if !finished.isEmpty {
+                    Section("History") { rows(finished) }
                 }
             }
-            .frame(minWidth: 260, idealWidth: 300, maxWidth: 420)
+            .frame(minWidth: 280, idealWidth: 320, maxWidth: 440)
             .overlay {
                 if model.jobs.jobs.isEmpty {
-                    ContentUnavailableView("No jobs", systemImage: "tray", description: Text("Previews, releases and OTAs show up here."))
+                    ContentUnavailableView("No jobs yet", systemImage: "terminal",
+                                           description: Text("Previews, releases, uploads and OTAs show up here, with their live logs."))
                 }
             }
 
@@ -30,7 +29,8 @@ struct JobsView: View {
                 if let job = model.jobs.job(id: model.selectedJobID) {
                     JobDetailView(job: job)
                 } else {
-                    ContentUnavailableView("Select a job", systemImage: "list.bullet.rectangle")
+                    ContentUnavailableView("Select a job", systemImage: "sidebar.left",
+                                           description: Text("Pick a job on the left to see its log."))
                 }
             }
             .frame(minWidth: 480, maxWidth: .infinity, maxHeight: .infinity)
@@ -41,10 +41,57 @@ struct JobsView: View {
         .navigationTitle("Jobs")
         .toolbar {
             ToolbarItem {
-                Button("Clear Finished", systemImage: "trash") { model.jobs.clearFinished() }
-                    .disabled(model.jobs.jobs.allSatisfy(\.status.isActive))
-                    .help("Remove finished jobs from the history (their log files stay on disk)")
+                Button("Clear Finished", systemImage: "trash") {
+                    model.jobs.clearFinished()
+                    model.toasts.show(.neutral, "Finished jobs cleared", message: "Their log files stay on disk.")
+                }
+                .disabled(model.jobs.jobs.allSatisfy(\.status.isActive))
+                .help("Remove finished jobs from the history (their log files stay on disk)")
             }
+        }
+    }
+
+    private func rows(_ jobs: [Job]) -> some View {
+        ForEach(jobs) { job in
+            JobRow(job: job).tag(job.id)
+                .contextMenu {
+                    if job.status.isActive {
+                        Button("Cancel", role: .destructive) { model.jobs.cancel(job) }
+                    } else {
+                        Button("Remove from History") { model.jobs.remove(job) }
+                    }
+                }
+        }
+    }
+}
+
+extension Job.Kind {
+    var systemImage: String {
+        switch self {
+        case .build: "hammer"
+        case .ota: "bolt"
+        case .preview: "eye"
+        case .store: "storefront"
+        }
+    }
+
+    var label: String {
+        switch self {
+        case .build: "Build"
+        case .ota: "OTA"
+        case .preview: "Preview"
+        case .store: "Store"
+        }
+    }
+}
+
+extension Job.Status {
+    var tone: Tone {
+        switch self {
+        case .queued, .cancelled: .neutral
+        case .running, .cancelling: .info
+        case .succeeded: .success
+        case .failed: .danger
         }
     }
 }
@@ -54,15 +101,22 @@ struct JobRow: View {
 
     var body: some View {
         HStack(spacing: 10) {
-            JobStatusIcon(status: job.status)
+            ZStack(alignment: .bottomTrailing) {
+                IconBadge(systemImage: job.kind.systemImage, tone: job.status == .failed ? .danger : .accent, size: 28)
+                JobStatusIcon(status: job.status)
+                    .font(.system(size: 11))
+                    .background(Circle().fill(.background).padding(-1.5))
+                    .offset(x: 4, y: 4)
+            }
             VStack(alignment: .leading, spacing: 2) {
-                Text(job.title).lineLimit(1)
-                Text("\(job.project.name) · \(job.kind.rawValue)").font(.caption).foregroundStyle(.secondary)
+                Text(job.title).font(.geist(.callout, .medium)).lineLimit(1)
+                Text("\(job.project.name) · \(job.kind.label)").font(.geist(.caption)).foregroundStyle(.secondary)
             }
             Spacer()
-            JobDurationText(job: job, placeholder: "queued").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+            JobDurationText(job: job, placeholder: "queued").font(.code(.caption2)).foregroundStyle(.secondary)
         }
-        .padding(.vertical, 2)
+        .padding(.vertical, 3)
+        .help(job.failure ?? job.commandLine)
     }
 }
 
@@ -71,11 +125,11 @@ struct JobStatusIcon: View {
 
     var body: some View {
         switch status {
-        case .queued: Image(systemName: "clock").foregroundStyle(.secondary)
-        case .running, .cancelling: ProgressView().controlSize(.small)
-        case .succeeded: Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
-        case .failed: Image(systemName: "xmark.octagon.fill").foregroundStyle(.red)
-        case .cancelled: Image(systemName: "stop.circle").foregroundStyle(.secondary)
+        case .queued: Image(systemName: "clock.fill").foregroundStyle(.secondary).help("Queued: waiting its turn")
+        case .running, .cancelling: ProgressView().controlSize(.mini).help(status == .cancelling ? "Cancelling…" : "Running")
+        case .succeeded: Image(systemName: "checkmark.circle.fill").foregroundStyle(Tone.success.color).help("Succeeded")
+        case .failed: Image(systemName: "xmark.circle.fill").foregroundStyle(Tone.danger.color).help("Failed")
+        case .cancelled: Image(systemName: "stop.circle.fill").foregroundStyle(.secondary).help("Cancelled")
         }
     }
 }
@@ -86,47 +140,64 @@ struct JobDetailView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            VStack(alignment: .leading, spacing: 8) {
-                HStack(alignment: .firstTextBaseline) {
-                    JobStatusIcon(status: job.status)
-                    Text(job.title).font(.title3.weight(.semibold))
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(alignment: .center, spacing: 12) {
+                    IconBadge(systemImage: job.kind.systemImage, tone: job.status.tone == .neutral ? .accent : job.status.tone, size: 36)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(job.title).font(.geist(.title3)).lineLimit(1)
+                        HStack(spacing: 6) {
+                            Chip(text: job.status.rawValue.capitalized, tone: job.status.tone)
+                            Chip(text: job.kind.label, systemImage: job.kind.systemImage)
+                            Text(job.project.name).font(.geist(.caption)).foregroundStyle(.secondary)
+                        }
+                    }
                     Spacer()
                     if job.status.isActive {
                         Button("Cancel", systemImage: "stop.fill", role: .destructive) { model.jobs.cancel(job) }
                             .disabled(job.status == .cancelling)
+                            .help("Stop this job and every process it started")
                     }
-                    Button("Copy Log", systemImage: "doc.on.doc") {
+                    IconButton("Copy Log", systemImage: "doc.on.doc", help: "Copy the whole log") {
                         NSPasteboard.general.clearContents()
                         NSPasteboard.general.setString(job.fullLog, forType: .string)
+                        model.toasts.show(.success, "Log copied", message: "\(job.fullLog.split(separator: "\n").count) lines")
                     }
                     if let file = job.logFile {
-                        Button("Show Log File", systemImage: "folder") { NSWorkspace.shared.activateFileViewerSelecting([file]) }
+                        IconButton("Show Log File", systemImage: "folder", help: "Show the log file in Finder") {
+                            NSWorkspace.shared.activateFileViewerSelecting([file])
+                        }
                     }
                 }
-                Text(job.commandLine).font(.caption.monospaced()).foregroundStyle(.secondary).textSelection(.enabled).lineLimit(2)
+                Text("$ " + job.commandLine).font(.code(.caption)).foregroundStyle(.secondary).textSelection(.enabled).lineLimit(2)
+                    .padding(.horizontal, 10).padding(.vertical, 7)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(.quaternary.opacity(0.35), in: .rect(cornerRadius: Radius.small, style: .continuous))
                 HStack(spacing: 16) {
-                    Text(job.project.name)
-                    Text(job.status.rawValue.capitalized)
                     if let started = job.startedAt {
-                        Text("Started \(started.formatted(Calendar.current.isDateInToday(started) ? .dateTime.hour().minute().second() : .dateTime.month().day().hour().minute()))")
+                        Label("Started \(started.formatted(Calendar.current.isDateInToday(started) ? .dateTime.hour().minute().second() : .dateTime.month().day().hour().minute()))",
+                              systemImage: "clock")
+                    } else {
+                        Label("Queued \(job.queuedAt.formatted(.dateTime.hour().minute()))", systemImage: "clock")
                     }
-                    JobDurationText(job: job, placeholder: "")
-                    if let failure = job.failure { Text(failure).foregroundStyle(.red) }
+                    Label { JobDurationText(job: job, placeholder: "—") } icon: { Image(systemName: "timer") }
                 }
-                .font(.caption)
+                .font(.geist(.caption))
                 .foregroundStyle(.secondary)
+                if let failure = job.failure {
+                    Notice(.danger, "This job failed", message: failure)
+                }
                 if let result = job.prettyResult {
                     DisclosureGroup("Result") {
                         ScrollView {
-                            Text(result).font(.caption.monospaced()).textSelection(.enabled)
+                            Text(result).font(.code(.caption)).textSelection(.enabled)
                                 .frame(maxWidth: .infinity, alignment: .leading)
                         }
                         .frame(maxHeight: 180)
                     }
-                    .font(.callout)
+                    .font(.geist(.callout, .medium))
                 }
             }
-            .padding(16)
+            .padding(18)
             Divider()
             LogView(job: job)
         }
@@ -149,7 +220,7 @@ struct LogView: View {
                         .fixedSize(horizontal: true, vertical: false)
                 }
             }
-            .font(.system(size: 11, design: .monospaced))
+            .font(.geist(size: 11.5, mono: true))
             .textSelection(.enabled)
             .padding(10)
         }
@@ -157,17 +228,19 @@ struct LogView: View {
         .defaultScrollAnchor(follow ? .bottomLeading : nil, for: .sizeChanges)
         .background(Color(nsColor: .textBackgroundColor))
         .overlay(alignment: .bottomTrailing) {
-            Toggle("Follow", isOn: $follow).toggleStyle(.button).controlSize(.small).padding(8)
+            Toggle(isOn: $follow) { Label("Follow", systemImage: "arrow.down.to.line") }
+                .toggleStyle(.button).controlSize(.small).padding(8)
+                .help(follow ? "Following new lines. Click to stop scrolling with the log" : "Click to keep the newest lines in view")
         }
     }
 
     private func color(for text: String) -> Color {
         // Before the "error" check: a passing result still carries "error":null.
-        if text.hasPrefix("RESULT_JSON:") { return Self.resultIsOK(text) ? .green : .red }
-        if text.hasPrefix("✗") || Self.mentionsError(text) { return .red }
-        if text.hasPrefix("✓") { return .green }
-        if text.hasPrefix("!") || text.hasPrefix("── ") { return .orange }
-        if text.hasPrefix("$ ") || text.hasPrefix("+ ") { return .blue }
+        if text.hasPrefix("RESULT_JSON:") { return Self.resultIsOK(text) ? Tone.success.color : Tone.danger.color }
+        if text.hasPrefix("✗") || Self.mentionsError(text) { return Tone.danger.color }
+        if text.hasPrefix("✓") { return Tone.success.color }
+        if text.hasPrefix("!") || text.hasPrefix("── ") { return Tone.warning.color }
+        if text.hasPrefix("$ ") || text.hasPrefix("+ ") { return Tone.info.color }
         return .primary
     }
 

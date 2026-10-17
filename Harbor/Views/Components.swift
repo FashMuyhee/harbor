@@ -55,7 +55,7 @@ private struct MonogramTile: View {
                        startPoint: .topLeading, endPoint: .bottomTrailing)
             .overlay {
                 Text(String(name.prefix(1)).uppercased())
-                    .font(.system(size: size * 0.46, weight: .semibold, design: .rounded))
+                    .font(.geist(size: size * 0.46, .semibold))
                     .foregroundStyle(.white)
             }
     }
@@ -67,48 +67,62 @@ private struct MonogramTile: View {
 struct Card<Content: View, Accessory: View>: View {
     var title: String?
     var systemImage: String?
+    var subtitle: String?
+    var tone: Tone
     @ViewBuilder var accessory: Accessory
     @ViewBuilder var content: Content
 
-    init(_ title: String? = nil, systemImage: String? = nil,
+    init(_ title: String? = nil, systemImage: String? = nil, subtitle: String? = nil, tone: Tone = .accent,
          @ViewBuilder accessory: () -> Accessory = { EmptyView() },
          @ViewBuilder content: () -> Content) {
         self.title = title
         self.systemImage = systemImage
+        self.subtitle = subtitle
+        self.tone = tone
         self.accessory = accessory()
         self.content = content()
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: 14) {
             if let title {
-                HStack(spacing: 6) {
-                    if let systemImage {
-                        Image(systemName: systemImage).foregroundStyle(.tint)
+                HStack(spacing: 10) {
+                    if let systemImage { IconBadge(systemImage: systemImage, tone: tone, size: 26) }
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(title).font(.geist(.headline))
+                        if let subtitle { Text(subtitle).font(.geist(.caption)).foregroundStyle(.secondary) }
                     }
-                    Text(title).font(.headline)
                     Spacer()
                     accessory
                 }
             }
             content
         }
-        .padding(16)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(.background.secondary, in: .rect(cornerRadius: 14, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(.separator.opacity(0.6), lineWidth: 0.5))
+        .surface()
     }
 }
 
 enum Health {
     case live, pending, idle, problem
 
-    var color: Color {
+    var color: Color { tone.color }
+
+    var tone: Tone {
         switch self {
-        case .live: .green
-        case .pending: .orange
-        case .idle: .secondary
-        case .problem: .red
+        case .live: .success
+        case .pending: .warning
+        case .idle: .neutral
+        case .problem: .danger
+        }
+    }
+
+    var label: String {
+        switch self {
+        case .live: "Live"
+        case .pending: "In progress"
+        case .idle: "Idle"
+        case .problem: "Problem"
         }
     }
 }
@@ -117,38 +131,49 @@ struct StatusDot: View {
     let health: Health
     var body: some View {
         Circle()
-            .fill(health.color)
+            .fill(health == .idle ? AnyShapeStyle(.tertiary) : AnyShapeStyle(health.color))
             .frame(width: 7, height: 7)
             .shadow(color: health == .idle ? .clear : health.color.opacity(0.6), radius: 3)
     }
 }
 
-/// A small headline number with a caption, e.g. the App Store's live version.
+/// A headline number with a caption, e.g. the App Store's live version.
 struct VersionTile: View {
     let title: String
     let value: String
     var detail: String = ""
     var health: Health = .idle
+    var systemImage: String = "number"
     var compact = false
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            HStack(spacing: 5) {
-                StatusDot(health: health)
-                Text(title).font(.caption.weight(.medium)).foregroundStyle(.secondary)
+        VStack(alignment: .leading, spacing: compact ? 5 : 8) {
+            HStack(spacing: 6) {
+                Image(systemName: systemImage)
+                    .font(.system(size: compact ? 10 : 11, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                Text(title).font(.geist(.caption, .medium)).foregroundStyle(.secondary).lineLimit(1)
+                Spacer(minLength: 2)
+                StatusDot(health: health).help(health.label)
             }
             Text(value)
-                .font(.system(compact ? .body : .title3, design: .rounded).weight(.semibold))
+                .font(.geist(compact ? .title3 : .title2, .semibold))
                 .monospacedDigit()
                 .lineLimit(1)
                 .minimumScaleFactor(0.7)
             if !detail.isEmpty {
-                Text(detail).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+                Text(detail).font(.geist(.caption2, .regular))
+                    .foregroundStyle(health == .problem ? AnyShapeStyle(Tone.danger.color) : AnyShapeStyle(.secondary))
+                    .lineLimit(1)
+                    .help(detail)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(compact ? 9 : 12)
-        .background(.quaternary.opacity(0.45), in: .rect(cornerRadius: 10, style: .continuous))
+        .padding(compact ? 10 : 14)
+        .background(.quaternary.opacity(compact ? 0.35 : 0.3), in: .rect(cornerRadius: Radius.medium, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: Radius.medium, style: .continuous)
+            .strokeBorder(health == .problem ? AnyShapeStyle(Tone.danger.color.opacity(0.35)) : AnyShapeStyle(.separator.opacity(0.4)),
+                          lineWidth: 0.5))
     }
 }
 
@@ -158,19 +183,9 @@ struct PlatformBadges: View {
 
     var body: some View {
         HStack(spacing: 4) {
-            if ios { badge("iOS", systemImage: "apple.logo") }
-            if android { badge("Android", systemImage: "smartphone") }
+            if ios { Chip(text: "iOS", systemImage: "apple.logo").help("Ships to the App Store") }
+            if android { Chip(text: "Android", systemImage: "smartphone").help("Ships to Google Play") }
         }
-    }
-
-    private func badge(_ title: String, systemImage: String) -> some View {
-        Label(title, systemImage: systemImage)
-            .labelStyle(.titleAndIcon)
-            .font(.caption2.weight(.medium))
-            .padding(.horizontal, 7)
-            .padding(.vertical, 3)
-            .background(.quaternary.opacity(0.6), in: .capsule)
-            .foregroundStyle(.secondary)
     }
 }
 
@@ -185,7 +200,7 @@ struct InfoRow<Value: View>: View {
             Spacer(minLength: 16)
             value.multilineTextAlignment(.trailing)
         }
-        .font(.callout)
+        .font(.geist(.callout))
     }
 }
 

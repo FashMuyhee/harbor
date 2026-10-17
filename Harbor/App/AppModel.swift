@@ -8,9 +8,12 @@ final class AppModel {
     let jobs = JobQueue()
     let status: StatusService
     let store: StoreService
+    let toasts = ToastCenter()
 
     var selection: SidebarItem? = .overview
     var selectedJobID: UUID?
+    /// The tab each app's page last showed, so switching apps keeps your place.
+    var projectTabs: [UUID: ProjectTab] = [:]
 
     /// Status and store data older than this are refreshed in the background.
     static let refreshInterval: TimeInterval = 5 * 60
@@ -26,6 +29,7 @@ final class AppModel {
         backfillIcons()
         jobs.onFinish = { [weak self] job in
             guard let self else { return }
+            announce(job)
             switch job.kind {
             case .preview: break
             case .store: Task { await self.store.refresh(job.project) }
@@ -84,6 +88,22 @@ final class AppModel {
         }
     }
 
+    /// A toast when a job ends. A passing preview already shows its result
+    /// where it was started, so only a failed one gets a toast.
+    private func announce(_ job: Job) {
+        let view = Toast.Action(title: "Open log") { [weak self] in self?.showJob(job) }
+        switch job.status {
+        case .succeeded where job.kind != .preview:
+            toasts.show(.success, "\(job.title) finished", message: job.project.name, action: view)
+        case .failed:
+            toasts.show(.danger, "\(job.title) failed", message: job.failure ?? job.project.name, action: view)
+        case .cancelled where job.kind != .preview:
+            toasts.show(.neutral, "\(job.title) cancelled", message: job.project.name)
+        default:
+            break
+        }
+    }
+
     func showJob(_ job: Job) {
         selectedJobID = job.id
         selection = .jobs
@@ -94,10 +114,13 @@ final class AppModel {
         context.insert(project)
         try? context.save()
         selection = .project(project.id)
+        toasts.show(.success, "\(project.name) added", message: "Next: connect the stores in Settings to see what's live.",
+                    action: Toast.Action(title: "Open Settings") { [weak self] in self?.projectTabs[project.id] = .settings })
         Task { await refresh(project) }
     }
 
     func removeProject(_ project: Project) {
+        toasts.show(.neutral, "\(project.name) removed", message: "Its keys were deleted from the Keychain. The repo wasn't touched.")
         Secret.deleteAll(project.id)
         if selection == .project(project.id) { selection = .overview }
         context.delete(project)

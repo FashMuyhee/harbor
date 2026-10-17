@@ -23,11 +23,11 @@ struct PromoteSheet: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             HStack(spacing: 12) {
-                Image(systemName: "arrow.up.forward.circle.fill").font(.system(size: 30)).foregroundStyle(.tint)
+                IconBadge(systemImage: "arrow.triangle.merge", tone: .accent, size: 42)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("Promote \(from) → \(to)").font(.title2.weight(.semibold))
+                    Text("Promote \(from) → \(to)").font(.geist(.title2, .semibold))
                     Text("Moves what's been tested on \(from) to \(to), so it can go out as an OTA.")
-                        .font(.callout).foregroundStyle(.secondary)
+                        .font(.geist(.callout)).foregroundStyle(.secondary)
                 }
             }
 
@@ -37,6 +37,7 @@ struct PromoteSheet: View {
             HStack {
                 if let job = previewJob, job.status != .running {
                     Button("Show Log") { model.showJob(job); dismiss() }.buttonStyle(.link)
+                        .help("Open the dry run's log in Jobs")
                 }
                 Spacer()
                 Button("Cancel", role: .cancel) { dismiss() }.keyboardShortcut(.cancelAction)
@@ -64,18 +65,16 @@ struct PromoteSheet: View {
             ProgressView("Comparing \(from) and \(to)…").controlSize(.small)
         } else if let result {
             if !result.ok {
-                VStack(alignment: .leading, spacing: 6) {
-                    Label(result.error ?? "Couldn't check the branches", systemImage: "xmark.octagon.fill").foregroundStyle(.red)
-                    ForEach(result.conflicts, id: \.self) { Text("• \($0)").font(.callout.monospaced()) }
-                }
+                Notice(.danger, result.error ?? "Couldn't check the branches",
+                       message: result.conflicts.isEmpty ? nil : "Conflicts:\n" + result.conflicts.map { "• \($0)" }.joined(separator: "\n"))
             } else if result.commits.isEmpty {
-                Label("\(to) already has everything on \(from).", systemImage: "checkmark.circle.fill").foregroundStyle(.green)
+                Notice(.success, "\(to) already has everything on \(from)", message: "Nothing to promote.")
             } else {
                 VStack(alignment: .leading, spacing: 12) {
                     HStack(spacing: 8) {
-                        Text("\(result.commits.count) commit\(result.commits.count == 1 ? "" : "s")").font(.headline)
+                        Text("\(result.commits.count) commit\(result.commits.count == 1 ? "" : "s")").font(.geist(.headline))
                         Text(result.fastForward ? "fast-forward" : "merge commit")
-                            .font(.caption.weight(.semibold))
+                            .font(.geist(.caption, .semibold))
                             .padding(.horizontal, 7).padding(.vertical, 2)
                             .background(.secondary.opacity(0.12), in: .capsule)
                     }
@@ -83,10 +82,10 @@ struct PromoteSheet: View {
                         VStack(alignment: .leading, spacing: 4) {
                             ForEach(result.commits) { c in
                                 HStack(alignment: .firstTextBaseline, spacing: 8) {
-                                    Text(c.sha.prefix(7)).font(.caption.monospaced()).foregroundStyle(.secondary)
-                                    Text(c.subject).font(.callout).lineLimit(1)
+                                    Text(c.sha.prefix(7)).font(.code(.caption)).foregroundStyle(.secondary)
+                                    Text(c.subject).font(.geist(.callout)).lineLimit(1)
                                     Spacer(minLength: 8)
-                                    Text(c.author).font(.caption).foregroundStyle(.tertiary).lineLimit(1)
+                                    Text(c.author).font(.geist(.caption)).foregroundStyle(.tertiary).lineLimit(1)
                                 }
                             }
                         }
@@ -97,8 +96,7 @@ struct PromoteSheet: View {
                 }
             }
         } else {
-            Label("No result from promote.sh (\(previewJob?.failure ?? "see the log")).", systemImage: "exclamationmark.triangle")
-                .foregroundStyle(.orange)
+            Notice(.danger, "No result from promote.sh", message: previewJob?.failure ?? "See the log for what went wrong.")
         }
     }
 
@@ -108,18 +106,18 @@ struct PromoteSheet: View {
         if !result.nativeSinceRelease.isEmpty || (result.lastRelease == nil && !result.nativeFiles.isEmpty) {
             let files = result.nativeSinceRelease.isEmpty ? result.nativeFiles : result.nativeSinceRelease
             VStack(alignment: .leading, spacing: 4) {
-                Label("Native changes since \(release)", systemImage: "cpu").font(.callout.weight(.semibold)).foregroundStyle(.orange)
+                Label("Native changes since \(release)", systemImage: "cpu").font(.geist(.callout, .semibold)).foregroundStyle(Tone.warning.color)
                 Text("After this, OTAs from \(to) are blocked until the next store release. Fixes for live users go out as hotfixes (OTA → Hotfix a release).")
-                    .font(.caption).foregroundStyle(.secondary)
+                    .font(.geist(.caption)).foregroundStyle(.secondary)
                 Text(files.prefix(6).joined(separator: ", ") + (files.count > 6 ? " +\(files.count - 6) more" : ""))
-                    .font(.caption.monospaced()).foregroundStyle(.secondary)
+                    .font(.code(.caption)).foregroundStyle(.secondary)
             }
             .padding(10)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(.orange.opacity(0.08), in: .rect(cornerRadius: 8))
+            .background(Tone.warning.color.opacity(0.08), in: .rect(cornerRadius: Radius.medium))
         } else if result.lastRelease != nil {
             Label("No native changes since \(release): \(to) can still go out as an OTA.", systemImage: "checkmark.seal.fill")
-                .font(.callout).foregroundStyle(.green)
+                .font(.geist(.callout)).foregroundStyle(Tone.success.color)
         }
     }
 

@@ -61,8 +61,10 @@ struct PromoteToProductionSection: View {
 
     var body: some View {
         if versions.isEmpty {
-            Section("Promote to production") {
+            Section {
                 Text("No released versions yet. Release one to TestFlight / a Play test track first.").foregroundStyle(.secondary)
+            } header: {
+                FormHeader(title: "Promote to production", systemImage: "arrow.up.circle", subtitle: "Ship a tested build to everyone", tone: .success)
             }
         } else {
             Section {
@@ -70,7 +72,7 @@ struct PromoteToProductionSection: View {
                     ForEach(versions, id: \.self) { Text($0).tag($0) }
                 }
             } header: {
-                Text("Promote to production")
+                FormHeader(title: "Promote to production", systemImage: "arrow.up.circle", subtitle: "Ship a tested build to everyone", tone: .success)
             } footer: {
                 Text("For a version already on TestFlight and a Play test track. Set up each store below, then Check and Promote both together.")
             }
@@ -125,14 +127,16 @@ struct PromoteToProductionSection: View {
                 .lineLimit(3...8)
             HStack {
                 Button("Check", systemImage: "checklist") { if let i = inputs { run(i, commit: false) } }
+                    .help("Read both stores and validate the change without committing it")
                     .disabled(!isValid)
                 Spacer()
                 if checkJob != nil && !checkIsCurrent {
-                    Text("Options changed, check again.").font(.caption).foregroundStyle(.orange)
+                    Label("Options changed, check again", systemImage: "arrow.triangle.2.circlepath").font(.geist(.caption, .medium)).foregroundStyle(Tone.warning.color)
                 } else if !skipped.isEmpty {
-                    Text("\(skipped.joined(separator: " and ")) failed the check; Promote skips it.").font(.caption).foregroundStyle(.orange)
+                    Label("\(skipped.joined(separator: " and ")) failed the check; Promote skips it", systemImage: "xmark.octagon.fill").font(.geist(.caption, .medium)).foregroundStyle(Tone.danger.color)
                 }
                 Button("Promote to Production…", systemImage: "arrow.up.circle.fill") { confirming = true }
+                    .help(canPromote ? "Submit for review and move the Play release to production" : "Fill in each store and run Check first")
                     .buttonStyle(.borderedProminent)
                     .disabled(!canPromote)
                     .opacity(canPromote ? 1 : 0.45)
@@ -140,15 +144,15 @@ struct PromoteToProductionSection: View {
             if let job = checkJob {
                 HStack {
                     JobStatusIcon(status: job.status)
-                    Text("Check").font(.callout.weight(.semibold))
+                    Text("Check").font(.geist(.callout, .semibold))
                     Spacer()
-                    Button("Open in Jobs") { model.showJob(job) }.buttonStyle(.link)
-                    Button("Clear") { checkJobID = nil; checkedInputs = nil }.buttonStyle(.link)
+                    IconButton("Open in Jobs", systemImage: "arrow.up.forward.square", help: "Open this check in Jobs") { model.showJob(job) }
+                    IconButton("Clear", systemImage: "xmark.circle", help: "Hide this check (it stays in Jobs)") { checkJobID = nil; checkedInputs = nil }
                 }
                 LogView(job: job).frame(minHeight: 140, maxHeight: 220)
             }
         } header: {
-            Text("Both stores")
+            FormHeader(title: "Both stores", systemImage: "square.stack.3d.up", subtitle: "Check first; each store goes ahead on its own")
         } footer: {
             Text("Check reads both stores and validates the Play change without committing it; Promote submits the App Store version for review and moves the Play release to production. Each store goes ahead on its own: one failing the check doesn't stop the other.")
         }
@@ -237,13 +241,9 @@ private struct PlatformHeader: View {
 
     var body: some View {
         HStack(spacing: 6) {
-            Label(title, systemImage: systemImage)
+            FormHeader(title: title, systemImage: systemImage, tone: included ? .accent : .neutral)
             Spacer()
-            Text(included ? "Included" : "Skipped")
-                .font(.caption2.weight(.semibold))
-                .padding(.horizontal, 6).padding(.vertical, 2)
-                .background((included ? Color.accentColor : .secondary).opacity(0.15), in: .capsule)
-                .foregroundStyle(included ? Color.accentColor : .secondary)
+            Chip(text: included ? "Included" : "Skipped", systemImage: included ? "checkmark" : "minus", tone: included ? .accent : .neutral)
         }
     }
 }

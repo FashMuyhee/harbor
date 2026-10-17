@@ -15,7 +15,7 @@ struct ProjectJobsCard: View {
             Button("All Jobs") { model.selection = .jobs }.buttonStyle(.link)
         } content: {
             if jobs.isEmpty {
-                Text("Nothing has run for this app yet.").font(.callout).foregroundStyle(.secondary)
+                Text("Nothing has run for this app yet.").font(.geist(.callout)).foregroundStyle(.secondary)
             }
             // Every active job, then recent finished ones up to 5 rows.
             ForEach(active + jobs.filter { !$0.status.isActive }.prefix(max(0, 5 - active.count))) { job in
@@ -31,16 +31,16 @@ struct ProjectJobsCard: View {
             JobStatusIcon(status: job.status).frame(width: 16)
             VStack(alignment: .leading, spacing: 1) {
                 Text(job.title).lineLimit(1)
-                Text(job.kind.rawValue.capitalized).font(.caption).foregroundStyle(.secondary)
+                Text(job.kind.rawValue.capitalized).font(.geist(.caption)).foregroundStyle(.secondary)
             }
             Spacer()
             VStack(alignment: .trailing, spacing: 1) {
                 Text(Self.when(job)).monospacedDigit()
                 JobDurationText(job: job, placeholder: "waiting").monospacedDigit()
-                    .font(.caption).foregroundStyle(.secondary)
+                    .font(.geist(.caption)).foregroundStyle(.secondary)
             }
         }
-        .font(.callout)
+        .font(.geist(.callout))
         .contentShape(.rect)
     }
 
@@ -82,16 +82,16 @@ struct LocalBuildsCard: View {
                         JobStatusIcon(status: job.status).frame(width: 16)
                         Text(job.title).lineLimit(1)
                         Spacer()
-                        Text(ProjectJobsCard.when(job)).font(.caption).foregroundStyle(.secondary)
+                        Text(ProjectJobsCard.when(job)).font(.geist(.caption)).foregroundStyle(.secondary)
                     }
                     .contentShape(.rect)
                 }
                 .buttonStyle(.plain)
-                .font(.callout)
+                .font(.geist(.callout))
             }
             if artifacts.isEmpty && runningBuild == nil {
                 Text("No local builds in build/. Releases built on this Mac land here.")
-                    .font(.callout).foregroundStyle(.secondary)
+                    .font(.geist(.callout)).foregroundStyle(.secondary)
             }
             ForEach(artifacts.prefix(6)) { a in
                 HStack(spacing: 10) {
@@ -100,17 +100,17 @@ struct LocalBuildsCard: View {
                     VStack(alignment: .leading, spacing: 1) {
                         Text(a.version ?? a.url.lastPathComponent).monospacedDigit()
                         Text("\(a.url.pathExtension) · \(a.size.formatted(.byteCount(style: .file)))")
-                            .font(.caption).foregroundStyle(.secondary)
+                            .font(.geist(.caption)).foregroundStyle(.secondary)
                     }
                     Spacer()
-                    Text(Fmt.relative(a.modified)).font(.caption).foregroundStyle(.secondary)
+                    Text(Fmt.relative(a.modified)).font(.geist(.caption)).foregroundStyle(.secondary)
                     Button("Show in Finder", systemImage: "magnifyingglass") {
                         NSWorkspace.shared.activateFileViewerSelecting([a.url])
                     }
                     .labelStyle(.iconOnly).buttonStyle(.borderless)
                     .help(a.url.path)
                 }
-                .font(.callout)
+                .font(.geist(.callout))
             }
         }
         .task(id: buildJobsKey) { artifacts = LocalArtifact.scan(project) }

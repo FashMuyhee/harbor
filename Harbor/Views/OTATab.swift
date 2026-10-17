@@ -88,12 +88,42 @@ struct OTATab: View {
     private var previewJob: Job? { model.jobs.job(id: previewJobID) }
     private var previewIsCurrent: Bool { previewJob != nil && previewArgs == args }
     private var canRun: Bool { isValid && previewIsCurrent && previewJob?.status == .succeeded }
+    private var steps: [FlowStep] {
+        let configured = isValid
+        let previewState: StepState
+        let previewDetail: String
+        if let job = previewJob {
+            if !previewIsCurrent {
+                (previewState, previewDetail) = (.warning, "Options changed since the last preview")
+            } else if job.status.isActive {
+                (previewState, previewDetail) = (.running, "Checking the native fingerprint…")
+            } else if job.status == .succeeded {
+                (previewState, previewDetail) = (.done, "Preview passed")
+            } else if job.otaResult?.blockedCurrentRuntime != nil {
+                (previewState, previewDetail) = (.failed, "Blocked: main has native changes")
+            } else {
+                (previewState, previewDetail) = (.failed, job.failure ?? "Preview failed")
+            }
+        } else {
+            (previewState, previewDetail) = (configured ? .current : .upcoming, "A dry run checks everything first")
+        }
+        let publishing = model.jobs.hasActiveJob(for: project.id, kinds: [.ota])
+        let source = useCurrent ? "main" : targets.isEmpty ? "pick a release" : "hotfix " + targets.sorted().joined(separator: ", ")
+        return [
+            FlowStep(title: "Choose", detail: configured ? "\(source) → \(channel)" : !hasTargets ? "Pick a source" : "Write a message",
+                     systemImage: "slider.horizontal.3", state: configured ? .done : .current),
+            FlowStep(title: "Preview", detail: previewDetail, systemImage: "eye", state: previewState),
+            FlowStep(title: "Publish", detail: publishing ? "An OTA is publishing" : canRun ? "Ready: confirm to publish" : "Unlocks after a passing preview",
+                     systemImage: "bolt", state: publishing ? .running : canRun ? .current : .upcoming),
+        ]
+    }
+
     private var contextIsCurrent: Bool { context != nil && contextArgs == sourceArgs }
 
     var body: some View {
         if !project.hasScript("ota.sh") {
-            ContentUnavailableView("scripts/ota.sh not found", systemImage: "bolt.slash",
-                                   description: Text("OTA publishing needs the Phase 4 script in this repo."))
+            MissingScriptView(project: project, script: "ota.sh", systemImage: "bolt.slash",
+                              purpose: "OTA updates run scripts/ota.sh in the repo.")
         } else {
             form
         }
@@ -101,7 +131,13 @@ struct OTATab: View {
 
     private var form: some View {
         Form {
-            Section("Where") {
+            Section {
+                FlowStepper(steps: steps)
+                    .listRowInsets(EdgeInsets())
+                    .listRowBackground(Color.clear)
+            }
+
+            Section {
                 Picker("Platforms", selection: $platform) {
                     Text("iOS + Android").tag("all")
                     Text("iOS").tag("ios")
@@ -112,43 +148,55 @@ struct OTATab: View {
                     Text("production").tag("production")
                 }
                 .pickerStyle(.segmented)
+                .help("preview reaches internal testers; production reaches everyone on that version")
+            } header: {
+                FormHeader(title: "Where", systemImage: "scope", subtitle: "Which apps get this update")
             }
 
             sourceSection
 
             changesSection
 
-            Section("Update") {
+            Section {
                 TextField("Message", text: $message, prompt: Text("What changed"), axis: .vertical)
+                if message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && hasTargets {
+                    Label("A message is required. Draft one from the commits, or ask Claude.", systemImage: "text.cursor")
+                        .font(.geist(.caption)).foregroundStyle(.secondary)
+                }
                 Toggle("Critical: apply on this launch", isOn: $critical)
+                    .help("Users get the update the moment the app opens, instead of on the next launch")
                 LabeledContent("Rollout") {
                     HStack {
                         Slider(value: $rollout, in: 1...100, step: 1)
                         Text("\(Int(rollout))%").monospacedDigit().frame(width: 44, alignment: .trailing)
                     }
                 }
+                .help("Share of users who get the update; raise it later from EAS")
+            } header: {
+                FormHeader(title: "Update", systemImage: "text.bubble", subtitle: "What users get")
             }
 
             Section {
                 DisclosureGroup(isExpanded: $showEscapeHatches) {
                     Label("Force runtime publishes the current main JS to the selected older runtime(s). Only safe for pure-JS changes that the installed binary can run. A mistake can crash every user on that version.",
                           systemImage: "exclamationmark.triangle.fill")
-                        .foregroundStyle(.red)
-                        .font(.callout)
+                        .foregroundStyle(Tone.danger.color)
+                        .font(.geist(.callout))
                     Toggle("Force runtime", isOn: $forceRuntime)
                     if forceRuntime {
                         TextField("Type \(targets.sorted().joined(separator: ",")) to confirm", text: $forceConfirmation)
                     }
                     Toggle("Skip the native fingerprint check", isOn: $skipFingerprint)
                     Text("Only for builds with no v<version> tag to compare against. Without the check, nothing stops an update that needs native code the installed app doesn't have.")
-                        .font(.caption).foregroundStyle(.secondary)
+                        .font(.geist(.caption)).foregroundStyle(.secondary)
                 } label: {
                     // The whole row toggles, not just the chevron.
                     Button { withAnimation { showEscapeHatches.toggle() } } label: {
                         HStack {
                             Text("Escape hatches")
+                            Label("Escape hatches", systemImage: "exclamationmark.shield").labelStyle(.iconOnly).foregroundStyle(Tone.danger.color)
                             if forceRuntime || skipFingerprint {
-                                Text("ON").font(.caption2.weight(.bold)).foregroundStyle(.red)
+                                Chip(text: "ON", tone: .danger)
                             }
                             Spacer()
                         }
@@ -160,19 +208,26 @@ struct OTATab: View {
 
             Section {
                 HStack {
-                    Button("Reset", systemImage: "arrow.counterclockwise") { resetForm() }
-                        .help("Clear every option, the changes, Claude's review and the preview")
-                    Button("Preview (dry run)", systemImage: "eye") { preview() }.disabled(!isValid)
+                    IconButton("Reset", systemImage: "arrow.counterclockwise", help: "Clear every option, the changes, Claude's review and the preview") { resetForm() }
+                    Button("Preview (dry run)", systemImage: "eye") { preview() }
+                        .disabled(!isValid)
+                        .controlSize(.large)
+                        .help(isValid ? "Run every check, including the native fingerprint, without publishing" : "Pick a source and write a message first")
                     Spacer()
                     if previewJob != nil && !previewIsCurrent {
-                        Text("Options changed, preview again.").font(.caption).foregroundStyle(.orange)
+                        Label("Options changed, preview again", systemImage: "arrow.triangle.2.circlepath")
+                            .font(.geist(.caption, .medium)).foregroundStyle(Tone.warning.color)
                     }
                     Button("Publish OTA…", systemImage: "bolt.fill") { confirming = true }
                         .buttonStyle(.borderedProminent)
                         .tint(forceRuntime || skipFingerprint ? .red : nil)
+                        .controlSize(.large)
                         .disabled(!canRun)
                         .opacity(canRun ? 1 : 0.45)
+                        .help(canRun ? "Publish to \(channel)" : "Run a passing preview with these exact options first")
                 }
+            } header: {
+                FormHeader(title: "Preview, then publish", systemImage: "checkmark.shield", subtitle: "Nothing is published until you confirm", tone: .success)
             } footer: {
                 Text("Before publishing, ota.sh compares Expo's native fingerprint with the store build's (tag v<version>) and blocks updates the installed app can't run.")
             }
@@ -185,12 +240,12 @@ struct OTATab: View {
                     LogView(job: job).frame(minHeight: 240)
                 } header: {
                     HStack {
-                        JobStatusIcon(status: job.status)
-                        Text("Preview")
+                        FormHeader(title: "Preview result", systemImage: "doc.text.magnifyingglass",
+                                   subtitle: job.status == .failed ? "The preview failed: see the log" : "What ota.sh would do",
+                                   tone: job.status == .failed ? .danger : .accent)
                         Spacer()
-                        Button("Open in Jobs") { model.showJob(job) }.buttonStyle(.link)
-                        Button("Clear") { clearPreview() }.buttonStyle(.link)
-                            .help("Hide this preview (it stays in Jobs)")
+                        IconButton("Open in Jobs", systemImage: "arrow.up.forward.square", help: "Open this preview in Jobs") { model.showJob(job) }
+                        IconButton("Clear", systemImage: "xmark.circle", help: "Hide this preview (it stays in Jobs)") { clearPreview() }
                     }
                 }
             }
@@ -214,10 +269,11 @@ struct OTATab: View {
                 Text("Hotfix a release").tag(Source.hotfix)
             }
             .pickerStyle(.segmented)
+            .help("Main ships what's on main to its own version; a hotfix cherry-picks fixes onto an older release")
 
             if source == .main && !forceRuntime {
                 Text("Publishes origin/main to the version it's on. If main has native changes since that version's store build, the fingerprint check blocks it and you hotfix instead.")
-                    .font(.caption).foregroundStyle(.secondary)
+                    .font(.geist(.caption)).foregroundStyle(.secondary)
             } else {
                 if versions.isEmpty {
                     Text("No releases yet. Each store release tags vX.Y.Z.").foregroundStyle(.secondary)
@@ -230,7 +286,7 @@ struct OTATab: View {
                 if canCherryPick { commitPicker }
             }
         } header: {
-            Text("Source")
+            FormHeader(title: "Source", systemImage: "arrow.triangle.branch", subtitle: "Which code goes out")
         }
     }
 
@@ -238,23 +294,23 @@ struct OTATab: View {
     private var commitPicker: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack {
-                Text("Fixes to cherry-pick").font(.callout.weight(.semibold))
+                Text("Fixes to cherry-pick").font(.geist(.callout, .semibold))
                 Spacer()
                 if let candidatesBase {
-                    Text("on main since \(candidatesBase)").font(.caption).foregroundStyle(.secondary)
+                    Text("on main since \(candidatesBase)").font(.geist(.caption)).foregroundStyle(.secondary)
                 }
             }
             if let candidatesError {
-                Text(candidatesError).font(.caption).foregroundStyle(.orange)
+                FieldError(candidatesError)
             } else if targets.isEmpty {
-                Text("Pick a version above.").font(.caption).foregroundStyle(.secondary)
+                Text("Pick a version above.").font(.geist(.caption)).foregroundStyle(.secondary)
             } else if candidatesLoading {
                 HStack(spacing: 6) {
                     ProgressView().controlSize(.mini)
-                    Text("Loading commits on main…").font(.caption).foregroundStyle(.secondary)
+                    Text("Loading commits on main…").font(.geist(.caption)).foregroundStyle(.secondary)
                 }
             } else if candidates.isEmpty {
-                Text("Main has no commits since that release.").font(.caption).foregroundStyle(.secondary)
+                Text("Main has no commits since that release.").font(.geist(.caption)).foregroundStyle(.secondary)
             }
             ScrollView {
                 VStack(alignment: .leading, spacing: 4) {
@@ -263,10 +319,10 @@ struct OTATab: View {
                             get: { pickedCommits.contains(c.sha) },
                             set: { if $0 { pickedCommits.insert(c.sha) } else { pickedCommits.remove(c.sha) } })) {
                             HStack(spacing: 6) {
-                                Text(c.sha.prefix(7)).font(.caption.monospaced()).foregroundStyle(.secondary)
-                                Text(c.subject).font(.callout).lineLimit(1)
+                                Text(c.sha.prefix(7)).font(.code(.caption)).foregroundStyle(.secondary)
+                                Text(c.subject).font(.geist(.callout)).lineLimit(1)
                                 if c.native {
-                                    Label("native", systemImage: "cpu").font(.caption2).foregroundStyle(.orange)
+                                    Chip(text: "native", systemImage: "cpu", tone: .warning)
                                         .help("Touches files that can affect native code; the fingerprint check will likely block it")
                                 }
                             }
@@ -279,26 +335,21 @@ struct OTATab: View {
             .frame(maxHeight: candidates.count > 8 ? 220 : nil)
             TextField("Other commits", text: $cherryPicks, prompt: Text("Optional SHAs from other branches, comma separated"))
             Text("The first hotfix for a version creates release/<version> from its tag and pushes it; later ones reuse it.")
-                .font(.caption).foregroundStyle(.secondary)
+                .font(.geist(.caption)).foregroundStyle(.secondary)
         }
     }
 
     private func blockedHint(runtime: String) -> some View {
-        HStack(alignment: .top, spacing: 10) {
-            Image(systemName: "cpu").foregroundStyle(.orange)
-            VStack(alignment: .leading, spacing: 6) {
-                Text("Main has native changes the \(runtime) store build doesn't have").font(.callout.weight(.semibold))
-                Text("Those changes ship in the next store release. To fix \(runtime) users now, publish only the fix commits as a hotfix.")
-                    .font(.caption).foregroundStyle(.secondary)
-                Button("Hotfix \(runtime) Instead", systemImage: "bandage") {
-                    source = .hotfix
-                    targets = [runtime]
-                }
+        Notice(.warning, "Main has native changes the \(runtime) store build doesn't have",
+               message: "Those changes ship in the next store release. To fix \(runtime) users now, publish only the fix commits as a hotfix.",
+               systemImage: "cpu") {
+            Button("Hotfix \(runtime) Instead", systemImage: "bandage") {
+                source = .hotfix
+                targets = [runtime]
             }
+            .padding(.top, 4)
+            .help("Switch to Hotfix with \(runtime) selected")
         }
-        .padding(10)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(.orange.opacity(0.08), in: .rect(cornerRadius: 8))
     }
 
     /// Reloads the candidate list when the hotfix target changes.
@@ -330,7 +381,9 @@ struct OTATab: View {
             HStack(spacing: 10) {
                 Button("Draft from Commits", systemImage: "text.badge.plus") { draft() }
                     .disabled(!hasTargets || aiActivity != nil)
+                    .help("Write the update message from the commits since the last OTA")
                 Button("Ask Claude", systemImage: "sparkles") { askClaude() }
+                    .help("Claude Code on this Mac reviews the changes: risk, native concerns, what to test")
                     .buttonStyle(.borderedProminent)
                     .disabled(!hasTargets || aiActivity != nil)
                     // A disabled prominent button keeps its tint in a grouped Form; dim it.
@@ -338,8 +391,8 @@ struct OTATab: View {
                 Spacer()
                 if let aiActivity {
                     ProgressView().controlSize(.small)
-                    Text(aiActivity).font(.caption).foregroundStyle(.secondary)
-                    Button("Cancel") { aiTask?.cancel() }.controlSize(.small)
+                    Text(aiActivity).font(.geist(.caption)).foregroundStyle(.secondary)
+                    Button("Cancel") { aiTask?.cancel() }.controlSize(.small).help("Stop reading the changes or the review")
                 } else if context != nil || review != nil || aiError != nil {
                     Button("Clear", systemImage: "xmark.circle") { clearChanges() }
                         .controlSize(.small)
@@ -348,14 +401,15 @@ struct OTATab: View {
             }
 
             if let aiError {
-                Label(aiError, systemImage: "exclamationmark.triangle.fill").foregroundStyle(.orange).font(.callout)
+                Notice(.danger, "That didn't work", message: aiError)
             }
 
             if let context, contextIsCurrent {
-                ForEach(context.errors, id: \.self) { Label($0, systemImage: "xmark.octagon.fill").foregroundStyle(.red) }
+                ForEach(context.errors, id: \.self) { Notice(.danger, $0) }
                 ForEach(context.targets) { ChangesSummary(target: $0) }
             } else if context != nil {
-                Text("Options changed since these changes were loaded.").font(.caption).foregroundStyle(.orange)
+                Label("Options changed since these changes were loaded", systemImage: "arrow.triangle.2.circlepath")
+                    .font(.geist(.caption, .medium)).foregroundStyle(Tone.warning.color)
             }
 
             if let review {
@@ -363,7 +417,7 @@ struct OTATab: View {
                                  dismiss: { self.review = nil })
             }
         } header: {
-            Text("Changes")
+            FormHeader(title: "Changes", systemImage: "list.bullet.rectangle", subtitle: "What's in this update, and a second opinion", tone: .info)
         } footer: {
             Text("Ask Claude runs Claude Code on this Mac with your Claude account (no API key), with no tools: it only sees the commits and diff above.")
         }
@@ -483,21 +537,21 @@ private struct ChangesSummary: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .firstTextBaseline) {
-                Text(target.target == "current" ? "Main" : "Hotfix \(target.target) (\(target.source))").font(.callout.weight(.semibold))
-                Text("runtime \(target.runtimeVersion)").font(.caption).foregroundStyle(.secondary)
+                Text(target.target == "current" ? "Main" : "Hotfix \(target.target) (\(target.source))").font(.geist(.callout, .semibold))
+                Text("runtime \(target.runtimeVersion)").font(.geist(.caption)).foregroundStyle(.secondary)
                 Spacer()
-                Text("\(target.commits.count) commits · \(target.files.count) files").font(.caption).foregroundStyle(.secondary)
+                Text("\(target.commits.count) commits · \(target.files.count) files").font(.geist(.caption)).foregroundStyle(.secondary)
             }
-            Text(target.sinceDescription).font(.caption).foregroundStyle(.secondary)
+            Text(target.sinceDescription).font(.geist(.caption)).foregroundStyle(.secondary)
             if !target.nativeRiskFiles.isEmpty {
                 VStack(alignment: .leading, spacing: 3) {
                     Label("Touches files that can affect native code", systemImage: "cpu")
-                        .font(.caption.weight(.semibold)).foregroundStyle(.orange)
+                        .font(.geist(.caption, .semibold)).foregroundStyle(Tone.warning.color)
                     ForEach(target.nativeRiskFiles.prefix(8), id: \.self) {
-                        Text($0).font(.caption.monospaced()).foregroundStyle(.secondary)
+                        Text($0).font(.code(.caption)).foregroundStyle(.secondary)
                     }
                     if target.nativeRiskFiles.count > 8 {
-                        Text("+\(target.nativeRiskFiles.count - 8) more").font(.caption).foregroundStyle(.secondary)
+                        Text("+\(target.nativeRiskFiles.count - 8) more").font(.geist(.caption)).foregroundStyle(.secondary)
                     }
                 }
                 .padding(8)
@@ -508,14 +562,14 @@ private struct ChangesSummary: View {
                 VStack(alignment: .leading, spacing: 3) {
                     ForEach(target.commits.prefix(40)) { c in
                         HStack(alignment: .firstTextBaseline, spacing: 6) {
-                            Text(c.sha.prefix(7)).font(.caption.monospaced()).foregroundStyle(.secondary)
-                            Text(c.subject).font(.caption).lineLimit(1)
-                            if c.cherryPick { Text("cherry-pick").font(.caption2).foregroundStyle(.tint) }
+                            Text(c.sha.prefix(7)).font(.code(.caption)).foregroundStyle(.secondary)
+                            Text(c.subject).font(.geist(.caption)).lineLimit(1)
+                            if c.cherryPick { Text("cherry-pick").font(.geist(.caption2)).foregroundStyle(.tint) }
                         }
                     }
                 }
             }
-            .font(.caption)
+            .font(.geist(.caption))
         }
         .padding(.vertical, 4)
     }
@@ -529,9 +583,9 @@ struct ClaudeReviewView: View {
 
     private var riskColor: Color {
         switch review.risk {
-        case "high": .red
-        case "medium": .orange
-        default: .green
+        case "high": Tone.danger.color
+        case "medium": Tone.warning.color
+        default: Tone.success.color
         }
     }
 
@@ -539,26 +593,23 @@ struct ClaudeReviewView: View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 8) {
                 Image(systemName: "sparkles").foregroundStyle(.tint)
-                Text("Claude's review").font(.headline)
+                Text("Claude's review").font(.geist(.headline))
                 Text("\(review.risk.capitalized) risk")
-                    .font(.caption.weight(.semibold))
+                    .font(.geist(.caption, .semibold))
                     .padding(.horizontal, 8).padding(.vertical, 3)
                     .background(riskColor.opacity(0.15), in: .capsule)
                     .foregroundStyle(riskColor)
                 Spacer()
-                Button("Ask Again", systemImage: "arrow.clockwise", action: askAgain)
-                    .help("Re-read the changes and get a fresh review")
-                Button("Apply Suggestions", action: apply)
+                IconButton("Ask Again", systemImage: "arrow.clockwise", help: "Re-read the changes and get a fresh review", action: askAgain)
+                Button("Apply Suggestions", systemImage: "wand.and.stars", action: apply)
+                    .buttonStyle(.borderedProminent)
                     .help("Use Claude's message, critical setting and rollout")
-                Button("Dismiss", systemImage: "xmark", action: dismiss)
-                    .labelStyle(.iconOnly)
-                    .buttonStyle(.borderless)
-                    .help("Hide this review")
+                IconButton("Dismiss", systemImage: "xmark", help: "Hide this review", action: dismiss)
             }
             Text(review.summary)
             Text(review.userImpact).foregroundStyle(.secondary)
             bullets("Why", review.riskReasons, color: .primary)
-            bullets("Native concerns", review.nativeConcerns, color: .orange)
+            bullets("Native concerns", review.nativeConcerns, color: Tone.warning.color)
             bullets("Check on a preview build", review.testFocus, color: .primary)
             Divider()
             VStack(alignment: .leading, spacing: 4) {
@@ -566,9 +617,9 @@ struct ClaudeReviewView: View {
                 LabeledContent("Critical", value: review.suggestCritical ? "Yes: \(review.criticalReason)" : "No: \(review.criticalReason)")
                 LabeledContent("Rollout", value: "\(review.suggestedRollout)%")
             }
-            .font(.callout)
+            .font(.geist(.callout))
             Text("Suggestions only. The native fingerprint check still decides whether the update can be published.")
-                .font(.caption2).foregroundStyle(.tertiary)
+                .font(.geist(.caption2)).foregroundStyle(.tertiary)
         }
         .padding(12)
         .background(.tint.opacity(0.06), in: .rect(cornerRadius: 10, style: .continuous))
@@ -579,8 +630,8 @@ struct ClaudeReviewView: View {
     private func bullets(_ title: String, _ items: [String], color: Color) -> some View {
         if !items.isEmpty {
             VStack(alignment: .leading, spacing: 3) {
-                Text(title).font(.caption.weight(.semibold)).foregroundStyle(.secondary)
-                ForEach(items, id: \.self) { Text("• \($0)").font(.callout).foregroundStyle(color) }
+                Text(title).font(.geist(.caption, .semibold)).foregroundStyle(.secondary)
+                ForEach(items, id: \.self) { Text("• \($0)").font(.geist(.callout)).foregroundStyle(color) }
             }
         }
     }

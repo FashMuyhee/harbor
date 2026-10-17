@@ -79,20 +79,22 @@ struct SubmitExistingSection: View {
                         if let url = artifact(p), let size = StoreUpload.fileSize(url) {
                             Text("\(url.lastPathComponent) · \(StoreUpload.byteCount(size))").foregroundStyle(.secondary)
                         } else {
-                            Text("build/\(artifact(p)?.lastPathComponent ?? "?") not found").foregroundStyle(.orange)
+                            Label("build/\(artifact(p)?.lastPathComponent ?? "?") not found", systemImage: "xmark.octagon.fill").foregroundStyle(Tone.danger.color)
                         }
                     }
                 }
                 HStack {
                     Button("Check", systemImage: "checklist") { if let p = plan { start(p, commit: false) } }
+                        .help("Validate the upload with each store without changing anything")
                         .disabled(!missing.isEmpty)
                     Spacer()
                     if checkJob != nil && !checkIsCurrent {
-                        Text("Options changed, check again.").font(.caption).foregroundStyle(.orange)
+                        Label("Options changed, check again", systemImage: "arrow.triangle.2.circlepath").font(.geist(.caption, .medium)).foregroundStyle(Tone.warning.color)
                     } else if !skipped.isEmpty {
-                        Text("\(skipped.joined(separator: " and ")) failed the check; Upload skips it.").font(.caption).foregroundStyle(.orange)
+                        Label("\(skipped.joined(separator: " and ")) failed the check; Upload skips it", systemImage: "xmark.octagon.fill").font(.geist(.caption, .medium)).foregroundStyle(Tone.danger.color)
                     }
                     Button("Upload…", systemImage: "paperplane.fill") { confirming = true }
+                        .help(canRun ? "Upload the builds that passed Check" : "Run Check first")
                         .buttonStyle(.borderedProminent)
                         .disabled(!canRun)
                         .opacity(canRun ? 1 : 0.45)
@@ -100,15 +102,15 @@ struct SubmitExistingSection: View {
                 if let job = checkJob {
                     HStack {
                         JobStatusIcon(status: job.status)
-                        Text("Check").font(.callout.weight(.semibold))
+                        Text("Check").font(.geist(.callout, .semibold))
                         Spacer()
-                        Button("Open in Jobs") { model.showJob(job) }.buttonStyle(.link)
-                        Button("Clear") { checkJobID = nil; checkedPlan = nil }.buttonStyle(.link)
+                        IconButton("Open in Jobs", systemImage: "arrow.up.forward.square", help: "Open this check in Jobs") { model.showJob(job) }
+                        IconButton("Clear", systemImage: "xmark.circle", help: "Hide this check (it stays in Jobs)") { checkJobID = nil; checkedPlan = nil }
                     }
                     LogView(job: job).frame(minHeight: 140, maxHeight: 220)
                 }
             } header: {
-                Text("Upload an existing build")
+                FormHeader(title: "Upload an existing build", systemImage: "arrow.up.doc", subtitle: "Retry an upload without rebuilding", tone: .info)
             } footer: {
                 Text("Uploads build/<platform>-<version> from an earlier release, for when an upload failed after a good build. Check uploads the Android bundle into a Play edit, validates it and discards it, and checks the iOS build isn't in App Store Connect yet. Each platform goes ahead on its own. Nothing is rebuilt, bumped, tagged or pushed.")
             }

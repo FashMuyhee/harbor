@@ -144,6 +144,14 @@ struct DetectedProject: Sendable {
     var warnings: [String] = []
     /// Harbor's release scripts for this repo (written on add when it uses EAS Update).
     var scripts = RepoScripts.Plan()
+
+    // What the Add App checklist shows.
+    var isGitRepo = false
+    var hasPackageJSON = false
+    var hasExpo = false
+    var hasEASJSON = false
+    /// Why `expo config` couldn't be read, if it couldn't.
+    var configError: String?
 }
 
 enum ProjectDetector {
@@ -151,6 +159,15 @@ enum ProjectDetector {
         var result = DetectedProject()
         let repo = URL(fileURLWithPath: repoPath)
         result.name = repo.lastPathComponent
+        let fm = FileManager.default
+        result.isGitRepo = fm.fileExists(atPath: repo.appending(path: ".git").path)
+        result.hasEASJSON = fm.fileExists(atPath: repo.appending(path: "eas.json").path)
+        if let data = try? Data(contentsOf: repo.appending(path: "package.json")),
+           let package = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            result.hasPackageJSON = true
+            let deps = ((package["dependencies"] as? [String: Any]) ?? [:]).merging((package["devDependencies"] as? [String: Any]) ?? [:]) { a, _ in a }
+            result.hasExpo = deps["expo"] != nil
+        }
 
         // `expo config` resolves app.config.ts exactly as EAS will.
         var config: [String: Any]?
@@ -171,9 +188,11 @@ enum ProjectDetector {
                     result.android = platforms.contains("android")
                 }
             } else {
+                result.configError = "`expo config` failed (\(out.termination.description))."
                 result.warnings.append("`expo config` failed (\(out.termination.description)); fill the details in by hand.")
             }
         } catch {
+            result.configError = "Couldn't run `expo config`: \(error.localizedDescription)"
             result.warnings.append("Couldn't run `expo config`: \(error.localizedDescription)")
         }
 

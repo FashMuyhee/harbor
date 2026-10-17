@@ -1,28 +1,39 @@
 import AppKit
 import SwiftUI
 
+/// The sections of an app's page.
+enum ProjectTab: String, CaseIterable, Identifiable {
+    case status = "Status", release = "Release", ota = "OTA Updates", settings = "Settings"
+    var id: String { rawValue }
+
+    var systemImage: String {
+        switch self {
+        case .status: "gauge.with.dots.needle.67percent"
+        case .release: "shippingbox"
+        case .ota: "bolt"
+        case .settings: "slider.horizontal.3"
+        }
+    }
+
+    var help: String {
+        switch self {
+        case .status: "What's live where: stores, OTA channels, git, builds and recent jobs"
+        case .release: "Build a new version on this Mac and upload it to the stores"
+        case .ota: "Publish a JavaScript update over the air, or hotfix an older release"
+        case .settings: "App details, store keys and the release scripts in the repo"
+        }
+    }
+}
+
 struct ProjectDetailView: View {
     @Environment(AppModel.self) private var model
     let project: Project
 
-    enum Tab: String, CaseIterable, Identifiable {
-        case status = "Status", release = "Release", ota = "OTA", settings = "Settings"
-        var id: String { rawValue }
-        var systemImage: String {
-            switch self {
-            case .status: "gauge.with.dots.needle.33percent"
-            case .release: "shippingbox"
-            case .ota: "bolt"
-            case .settings: "gearshape"
-            }
-        }
-    }
-
-    @State private var tab: Tab = .status
+    private var tab: ProjectTab { model.projectTabs[project.id] ?? .status }
 
     var body: some View {
         VStack(spacing: 0) {
-            ProjectHeader(project: project)
+            ProjectHeader(project: project, tab: Binding(get: { tab }, set: { model.projectTabs[project.id] = $0 }))
             Divider()
             Group {
                 switch tab {
@@ -36,17 +47,10 @@ struct ProjectDetailView: View {
         }
         .navigationTitle(project.name)
         .toolbar {
-            ToolbarItem(placement: .principal) {
-                Picker("Section", selection: $tab) {
-                    ForEach(Tab.allCases) { Text($0.rawValue).tag($0) }
-                }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-            }
             ToolbarItem {
                 Button("Refresh", systemImage: "arrow.clockwise") { Task { await model.refresh(project) } }
                     .disabled(model.isRefreshing(project.id))
-                    .help("Refresh status and store data")
+                    .help("Refresh this app's status and store data")
             }
         }
     }
@@ -55,38 +59,94 @@ struct ProjectDetailView: View {
 struct ProjectHeader: View {
     @Environment(AppModel.self) private var model
     let project: Project
+    @Binding var tab: ProjectTab
     @State private var promoting = false
 
     var body: some View {
-        HStack(spacing: 16) {
-            ProjectIconView(project: project, size: 64)
-            VStack(alignment: .leading, spacing: 5) {
-                HStack(spacing: 8) {
-                    Text(project.name).font(.title.weight(.bold))
-                    if model.isRefreshing(project.id) { ProgressView().controlSize(.small) }
-                }
-                HStack(spacing: 8) {
-                    PlatformBadges(ios: project.supportsIOS, android: project.supportsAndroid)
-                    if !project.iosBundleID.isEmpty {
-                        Text(project.iosBundleID).font(.caption.monospaced()).foregroundStyle(.secondary).textSelection(.enabled)
+        VStack(alignment: .leading, spacing: 16) {
+            HStack(spacing: 16) {
+                ProjectIconView(project: project, size: 60)
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 10) {
+                        Text(project.name).font(.geist(.title))
+                        if model.isRefreshing(project.id) {
+                            ProgressView().controlSize(.small).help("Refreshing status and store data")
+                        }
+                    }
+                    HStack(spacing: 8) {
+                        PlatformBadges(ios: project.supportsIOS, android: project.supportsAndroid)
+                        if !project.iosBundleID.isEmpty {
+                            CopyableText(text: project.iosBundleID, label: "Bundle ID copied")
+                        }
+                        Text("·").foregroundStyle(.tertiary)
+                        CopyableText(text: project.displayPath, label: "Path copied")
                     }
                 }
-                Text(project.displayPath).font(.caption).foregroundStyle(.tertiary)
+                Spacer()
+                HStack(spacing: 8) {
+                    if project.hasScript("promote.sh") {
+                        Button { promoting = true } label: {
+                            Label("Promote dev → main", systemImage: "arrow.triangle.merge")
+                                .font(.geist(.callout, .medium))
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.large)
+                        .help("Move what's been tested on dev to main, ready for an OTA. Shows a dry run first.")
+                    }
+                    IconButton("Show in Finder", systemImage: "folder", help: "Show the repo in Finder") {
+                        NSWorkspace.shared.open(project.repoURL)
+                    }
+                    IconButton("Open in Terminal", systemImage: "apple.terminal", help: "Open the repo in Terminal") {
+                        if let terminal = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.apple.Terminal") {
+                            NSWorkspace.shared.open([project.repoURL], withApplicationAt: terminal, configuration: NSWorkspace.OpenConfiguration())
+                        }
+                    }
+                }
+            }
+            TabStrip(selection: $tab)
+        }
+        .padding(.horizontal, 28)
+        .padding(.top, 20)
+        .padding(.bottom, 12)
+        .sheet(isPresented: $promoting) { PromoteSheet(project: project) }
+    }
+}
+
+/// Icon + label tabs under the header. Each tab's tooltip says what's in it.
+struct TabStrip: View {
+    @Binding var selection: ProjectTab
+    @Namespace private var underline
+    @State private var hovered: ProjectTab?
+
+    var body: some View {
+        HStack(spacing: 4) {
+            ForEach(ProjectTab.allCases) { tab in
+                let selected = tab == selection
+                Button { withAnimation(.smooth(duration: 0.25)) { selection = tab } } label: {
+                    Label(tab.rawValue, systemImage: tab.systemImage)
+                        .font(.geist(.callout, selected ? .semibold : .medium))
+                        .foregroundStyle(selected ? AnyShapeStyle(.primary) : AnyShapeStyle(.secondary))
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 7)
+                        .background {
+                            if selected {
+                                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                    .fill(.tint.opacity(0.14))
+                                    .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(.tint.opacity(0.3), lineWidth: 0.5))
+                                    .matchedGeometryEffect(id: "tab", in: underline)
+                            } else if hovered == tab {
+                                RoundedRectangle(cornerRadius: 9, style: .continuous).fill(.quaternary.opacity(0.6))
+                            }
+                        }
+                        .contentShape(.rect)
+                }
+                .buttonStyle(.plain)
+                .onHover { hovered = $0 ? tab : (hovered == tab ? nil : hovered) }
+                .help(tab.help)
+                .keyboardShortcut(KeyEquivalent(Character("\(ProjectTab.allCases.firstIndex(of: tab)! + 1)")), modifiers: .command)
             }
             Spacer()
-            if project.hasScript("promote.sh") {
-                Button("Promote dev → main", systemImage: "arrow.up.forward.circle") { promoting = true }
-                    .buttonStyle(.bordered)
-                    .help("Move what's been tested on dev to main, ready for an OTA")
-            }
-            Button("Show in Finder", systemImage: "folder") { NSWorkspace.shared.open(project.repoURL) }
-                .labelStyle(.iconOnly)
-                .buttonStyle(.bordered)
-                .help("Show the repo in Finder")
         }
-        .padding(.horizontal, 24)
-        .padding(.vertical, 18)
-        .sheet(isPresented: $promoting) { PromoteSheet(project: project) }
     }
 }
 
@@ -104,27 +164,40 @@ struct StatusTab: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
                 if let error = model.status.errors[project.id] {
-                    Label(error, systemImage: "exclamationmark.triangle.fill")
-                        .foregroundStyle(.orange)
-                        .padding(12)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(.orange.opacity(0.1), in: .rect(cornerRadius: 10))
+                    Notice(.danger, "Couldn't read this app's status", message: error) {
+                        Button("Try Again", systemImage: "arrow.clockwise") { Task { await model.refresh(project) } }
+                            .controlSize(.small)
+                            .padding(.top, 4)
+                            .help("Run scripts/status.sh again")
+                    }
                 }
 
-                LazyVGrid(columns: [GridItem(.adaptive(minimum: 180), spacing: 12)], spacing: 12) {
-                    VersionTile(title: "Local", value: report?.local.version ?? "—",
-                                detail: "iOS \(report?.local.iosBuildNumber ?? "?") · Android \(report?.local.androidVersionCode.map(String.init) ?? "?")")
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 190), spacing: 12)], spacing: 12) {
+                    VersionTile(title: "On this Mac", value: report?.local.version ?? "—",
+                                detail: "iOS \(report?.local.iosBuildNumber ?? "?") · Android \(report?.local.androidVersionCode.map(String.init) ?? "?")",
+                                systemImage: "laptopcomputer")
+                        .help("The version in app.version.json, with the next build numbers")
                     if project.supportsIOS {
                         let t = store.iosTile
-                        VersionTile(title: "App Store", value: t.value, detail: t.detail, health: t.health)
+                        VersionTile(title: "App Store", value: t.value, detail: t.detail, health: t.health, systemImage: "apple.logo")
                     }
                     if project.supportsAndroid {
                         let t = store.playTile
-                        VersionTile(title: "Google Play", value: t.value, detail: t.detail, health: t.health)
+                        VersionTile(title: "Google Play", value: t.value, detail: t.detail, health: t.health, systemImage: "smartphone")
                     }
                     let ota = report?.lastOTA
                     VersionTile(title: "Last OTA", value: ota.map { $0.label ?? $0.runtimeVersion } ?? "—",
-                                detail: ota.map { "\($0.branch) · \($0.ageText)" } ?? "No updates yet", health: ota == nil ? .idle : .live)
+                                detail: ota.map { "\($0.branch) · \($0.ageText)" } ?? "No updates yet",
+                                health: ota == nil ? .idle : .live, systemImage: "bolt.fill")
+                }
+
+                if report == nil && model.status.loading.contains(project.id) {
+                    HStack(spacing: 10) {
+                        ProgressView().controlSize(.small)
+                        Text("Reading the repo and EAS (scripts/status.sh)…").font(.geist(.callout)).foregroundStyle(.secondary)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .surface(radius: Radius.medium, padding: 14)
                 }
 
                 HStack(alignment: .top, spacing: 18) {
@@ -142,27 +215,24 @@ struct StatusTab: View {
                         }
                     }
                 }
-
-                if report == nil && model.status.loading.contains(project.id) {
-                    ProgressView("Running status.sh…").frame(maxWidth: .infinity)
-                }
             }
-            .padding(24)
+            .padding(.horizontal, 28)
+            .padding(.vertical, 22)
         }
     }
 
     private func storesCard(_ store: StoreSnapshot) -> some View {
-        Card("Stores", systemImage: "storefront") {
+        Card("Stores", systemImage: "storefront", subtitle: "Live and pending versions, from the store APIs") {
             if project.supportsIOS {
                 InfoRow(title: "App Store") {
                     VStack(alignment: .trailing, spacing: 2) {
                         if let ios = store.ios {
                             Text(ios.live.map { "\($0.versionString) · \(Fmt.state($0.state))" } ?? "Not on sale")
                             if let pending = ios.pending {
-                                Text("\(pending.versionString) · \(Fmt.state(pending.state))").font(.caption).foregroundStyle(.orange)
+                                Text("\(pending.versionString) · \(Fmt.state(pending.state))").font(.geist(.caption)).foregroundStyle(Tone.warning.color)
                             }
                         }
-                        if let error = store.iosError { Text(error).font(.caption).foregroundStyle(.orange) }
+                        if let error = store.iosError { errorText(error) }
                     }
                 }
                 if let builds = store.ios?.builds, !builds.isEmpty {
@@ -170,7 +240,7 @@ struct StatusTab: View {
                         VStack(alignment: .trailing, spacing: 2) {
                             ForEach(builds.prefix(3)) { b in
                                 Text("\(b.version ?? "?") (\(b.buildNumber)) · \(Fmt.state(b.processingState)) · \(Fmt.relative(Fmt.date(b.uploadedDate)))")
-                                    .font(.caption)
+                                    .font(.geist(.caption))
                             }
                         }
                     }
@@ -181,12 +251,12 @@ struct StatusTab: View {
                     VStack(alignment: .trailing, spacing: 2) {
                         ForEach((store.play ?? []).filter { $0.live != nil }) { track in
                             Text("\(track.track): \(track.live?.summary ?? "—")")
-                                .font(track.track == "production" ? .callout : .caption)
+                                .font(.geist(track.track == "production" ? .callout : .caption))
                         }
                         if let play = store.play, play.allSatisfy({ $0.live == nil }) {
                             Text("No releases").foregroundStyle(.secondary)
                         }
-                        if let error = store.playError { Text(error).font(.caption).foregroundStyle(.orange) }
+                        if let error = store.playError { errorText(error) }
                     }
                 }
             }
@@ -194,42 +264,64 @@ struct StatusTab: View {
         }
     }
 
+    /// Missing setup ("Add …", "Set …") is a next step, not a failure.
+    @ViewBuilder
+    private func errorText(_ error: String) -> some View {
+        let setup = error.hasPrefix("Add ") || error.hasPrefix("Set ")
+        HStack(spacing: 4) {
+            Image(systemName: setup ? "key.horizontal" : "xmark.octagon.fill")
+            Text(error)
+        }
+        .font(.geist(.caption))
+        .foregroundStyle(setup ? AnyShapeStyle(.secondary) : AnyShapeStyle(Tone.danger.color))
+        if setup {
+            Button("Open Settings") { model.projectTabs[project.id] = .settings }
+                .buttonStyle(.link).font(.geist(.caption, .semibold))
+                .help("Add the store key in this app's Settings tab")
+        }
+    }
+
     private func gitCard(_ report: StatusReport) -> some View {
-        Card("Repository", systemImage: "arrow.triangle.branch") {
-            InfoRow("Branch", report.git.branch)
-            InfoRow("HEAD", Fmt.shortSHA(report.git.head))
+        Card("Repository", systemImage: "arrow.triangle.branch", subtitle: "The checkout on this Mac") {
+            InfoRow(title: "Branch") { Chip(text: report.git.branch, systemImage: "arrow.triangle.branch", tone: .accent, mono: true) }
+            InfoRow(title: "HEAD") { Text(Fmt.shortSHA(report.git.head)).font(.code(.callout)) }
             InfoRow(title: "Working tree") {
                 Label(report.git.dirty ? "Uncommitted changes" : "Clean",
                       systemImage: report.git.dirty ? "exclamationmark.circle.fill" : "checkmark.circle.fill")
-                    .foregroundStyle(report.git.dirty ? .orange : .green)
+                    .foregroundStyle(report.git.dirty ? Tone.warning.color : Tone.success.color)
+                    .help(report.git.dirty ? "Releases need a clean tree: commit or stash first" : "Nothing uncommitted")
             }
             InfoRow("Status fetched", Fmt.relative(project.statusFetchedAt))
         }
     }
 
     private func releasesCard(_ report: StatusReport) -> some View {
-        Card("Releases", systemImage: "tag") {
+        Card("Releases", systemImage: "tag", subtitle: "Store versions tagged in git") {
             let versions = report.git.releasedVersions
             if versions.isEmpty {
                 Text("No releases yet. Each release tags vX.Y.Z; a release/X.Y.Z branch only appears if a hotfix is cherry-picked onto it.")
-                    .font(.callout).foregroundStyle(.secondary)
+                    .font(.geist(.callout)).foregroundStyle(.secondary)
             }
             ForEach(versions.prefix(5), id: \.self) { v in
                 let tag = report.git.tags.first { $0.version == v }
                 let branch = report.git.releaseBranches.first { $0.version == v }
                 InfoRow(title: "v\(v)") {
-                    Text([tag.map { "tagged " + Fmt.relative(Fmt.date($0.date)) } ?? "no tag",
-                          branch.map { _ in "hotfix branch" }].compactMap(\.self).joined(separator: " · "))
-                        .foregroundStyle(.secondary)
+                    HStack(spacing: 6) {
+                        Text(tag.map { "tagged " + Fmt.relative(Fmt.date($0.date)) } ?? "no tag").foregroundStyle(.secondary)
+                        if branch != nil { Chip(text: "hotfix branch", systemImage: "bandage", tone: .warning) }
+                    }
                 }
             }
         }
     }
 
     private func buildsCard(_ report: StatusReport) -> some View {
-        Card("EAS builds", systemImage: "cloud") {
+        Card("EAS builds", systemImage: "cloud", subtitle: "Recent builds on your Expo account") {
             if let error = report.eas?.builds.errorMessage {
-                Text(error).foregroundStyle(.orange).font(.caption)
+                Notice(.danger, "Couldn't load EAS builds", message: error)
+            }
+            if report.builds.isEmpty && report.eas?.builds.errorMessage == nil {
+                Text("No EAS builds yet.").font(.geist(.callout)).foregroundStyle(.secondary)
             }
             ForEach(report.builds.prefix(5)) { b in
                 HStack(spacing: 10) {
@@ -237,18 +329,19 @@ struct StatusTab: View {
                         .frame(width: 16).foregroundStyle(.secondary)
                     VStack(alignment: .leading, spacing: 1) {
                         Text("\(b.appVersion ?? "?") (\(b.buildNumber ?? "?"))").monospacedDigit()
-                        Text("\(b.profile ?? "—") · \(b.channel ?? "—")").font(.caption).foregroundStyle(.secondary)
+                        Text("\(b.profile ?? "—") · \(b.channel ?? "—")").font(.geist(.caption)).foregroundStyle(.secondary)
                     }
                     Spacer()
                     VStack(alignment: .trailing, spacing: 1) {
                         HStack(spacing: 5) {
                             StatusDot(health: b.status == "FINISHED" ? .live : b.status == "ERRORED" ? .problem : .pending)
                             Text(Fmt.state(b.status))
+                                .foregroundStyle(b.status == "ERRORED" ? AnyShapeStyle(Tone.danger.color) : AnyShapeStyle(.primary))
                         }
-                        Text(Fmt.relative(Fmt.date(b.createdAt))).font(.caption).foregroundStyle(.secondary)
+                        Text(Fmt.relative(Fmt.date(b.createdAt))).font(.geist(.caption)).foregroundStyle(.secondary)
                     }
                 }
-                .font(.callout)
+                .font(.geist(.callout))
             }
         }
     }
@@ -259,7 +352,7 @@ struct StatusTab: View {
         let options = ["preview", "production"].filter(names.contains) + names.filter { $0 != "preview" && $0 != "production" }
         let selected: String? = options.contains(otaChannel) ? otaChannel : options.contains("production") ? "production" : options.first
         let channel = report.channels.first { $0.channel == selected }
-        return Card("OTA updates", systemImage: "bolt") {
+        return Card("OTA updates", systemImage: "bolt", subtitle: "Published over the air, by runtime", tone: .warning) {
             if options.count > 1 {
                 Picker("Channel", selection: Binding(get: { selected ?? "" }, set: { otaChannel = $0 })) {
                     ForEach(options, id: \.self) { Text($0.capitalized).tag($0) }
@@ -267,28 +360,29 @@ struct StatusTab: View {
                 .pickerStyle(.segmented)
                 .labelsHidden()
                 .fixedSize()
+                .help("Which OTA channel to show")
             }
         } content: {
             if let error = report.eas?.updates.errorMessage {
-                Text(error).foregroundStyle(.orange).font(.caption)
+                Notice(.danger, "Couldn't load OTA updates", message: error)
             }
             if let channel {
                 ForEach(channel.runtimes) { runtime in
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("Runtime \(runtime.runtimeVersion)").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                    VStack(alignment: .leading, spacing: 6) {
+                        Chip(text: "runtime \(runtime.runtimeVersion)", systemImage: "cpu", mono: true)
                         ForEach(runtime.updates.prefix(4)) { u in
                             HStack(alignment: .firstTextBaseline, spacing: 8) {
                                 Text(u.title).lineLimit(1)
                                 Spacer()
-                                Text(u.platforms.joined(separator: " + ")).font(.caption).foregroundStyle(.secondary)
-                                Text(u.ageText).font(.caption).foregroundStyle(.tertiary)
+                                Text(u.platforms.joined(separator: " + ")).font(.geist(.caption)).foregroundStyle(.secondary)
+                                Text(u.ageText).font(.geist(.caption)).foregroundStyle(.tertiary)
                             }
-                            .font(.callout)
+                            .font(.geist(.callout))
                         }
                     }
                 }
             } else if report.eas?.updates.errorMessage == nil {
-                Text("No updates yet.").font(.callout).foregroundStyle(.secondary)
+                Text("No updates yet.").font(.geist(.callout)).foregroundStyle(.secondary)
             }
         }
     }
@@ -359,8 +453,8 @@ struct ReleaseTab: View {
 
     var body: some View {
         if !project.hasScript("release.sh") {
-            ContentUnavailableView("scripts/release.sh not found", systemImage: "hammer",
-                                   description: Text("Add the release script to this repo first (Phase 3)."))
+            MissingScriptView(project: project, script: "release.sh", systemImage: "shippingbox",
+                              purpose: "Releases run scripts/release.sh in the repo.")
         } else {
             form
         }
@@ -368,7 +462,13 @@ struct ReleaseTab: View {
 
     private var form: some View {
         Form {
-            Section("Version") {
+            Section {
+                FlowStepper(steps: steps)
+                    .listRowInsets(EdgeInsets())
+                    .listRowBackground(Color.clear)
+            }
+
+            Section {
                 Picker("Version", selection: Binding(get: { versionChoice }, set: { pickedChoice = $0 })) {
                     if localIsUnreleased, let local { Text("\(local.version) as is").tag(VersionChoice.asIs) }
                     ForEach(SemVer.Part.allCases) { Text($0.rawValue.capitalized).tag(VersionChoice.bump($0)) }
@@ -389,13 +489,15 @@ struct ReleaseTab: View {
                         }
                     }
                     if localIsUnreleased && versionChoice != .asIs {
-                        Text("\(local.version) was bumped but never released. \"\(local.version) as is\" ships it without another bump.")
-                            .font(.caption).foregroundStyle(.orange)
+                        Notice(.warning, "\(local.version) was bumped but never released",
+                               message: "\"\(local.version) as is\" ships it without another bump.")
                     }
                 }
+            } header: {
+                FormHeader(title: "Version", systemImage: "number", subtitle: "What the new release is called")
             }
 
-            Section("Build & submit") {
+            Section {
                 Picker("Platforms", selection: $platform) {
                     Text("iOS + Android").tag("all")
                     Text("iOS").tag("ios")
@@ -408,23 +510,31 @@ struct ReleaseTab: View {
                 }
                 .disabled(!submit)
                 Toggle("Push to origin (main and the version tag)", isOn: $push)
-                Text(summary).font(.caption).foregroundStyle(.secondary)
+                Label(summary, systemImage: "text.alignleft").font(.geist(.caption)).foregroundStyle(.secondary)
+            } header: {
+                FormHeader(title: "Build & upload", systemImage: "hammer", subtitle: "Built on this Mac with eas build --local")
             }
 
             Section {
                 HStack {
-                    Button("Reset", systemImage: "arrow.counterclockwise") { resetForm() }
-                        .help("Back to the default options and clear the preview")
+                    IconButton("Reset", systemImage: "arrow.counterclockwise", help: "Back to the default options and clear the preview") { resetForm() }
                     Button("Preview (dry run)", systemImage: "eye") { preview() }
+                        .controlSize(.large)
+                        .help("Check the tree, branch, toolchain and keys without changing anything")
                     Spacer()
                     if previewJob != nil && !previewIsCurrent {
-                        Text("Options changed, preview again.").font(.caption).foregroundStyle(.orange)
+                        Label("Options changed, preview again", systemImage: "arrow.triangle.2.circlepath")
+                            .font(.geist(.caption, .medium)).foregroundStyle(Tone.warning.color)
                     }
-                    Button("Run Release…", systemImage: "hammer.fill") { confirming = true }
+                    Button("Run Release…", systemImage: "paperplane.fill") { confirming = true }
                         .buttonStyle(.borderedProminent)
+                        .controlSize(.large)
                         .disabled(!canRun)
                         .opacity(canRun ? 1 : 0.45)
+                        .help(canRun ? "Bump, tag, build and upload \(targetVersion ?? "")" : "Run a passing preview with these exact options first")
                 }
+            } header: {
+                FormHeader(title: "Preview, then run", systemImage: "checkmark.shield", subtitle: "Nothing changes until you confirm", tone: .success)
             } footer: {
                 Text("The dry run checks the tree, branch, toolchain and keys, and prints every command. Run is enabled once it passes with these exact options. A release only tags vX.Y.Z; a release branch is made later, only if a hotfix needs one.")
             }
@@ -435,10 +545,10 @@ struct ReleaseTab: View {
                     LogView(job: job).frame(minHeight: 240)
                 } header: {
                     HStack {
-                        Text("Preview")
+                        FormHeader(title: "Preview result", systemImage: "doc.text.magnifyingglass", subtitle: "Every command the release would run")
                         Spacer()
-                        Button("Open in Jobs") { model.showJob(job) }.buttonStyle(.link)
-                        Button("Clear") { previewJobID = nil; previewArgs = [] }.buttonStyle(.link)
+                        IconButton("Open in Jobs", systemImage: "arrow.up.forward.square", help: "Open this preview in Jobs") { model.showJob(job) }
+                        IconButton("Clear", systemImage: "xmark.circle", help: "Hide this preview (it stays in Jobs)") { previewJobID = nil; previewArgs = [] }
                     }
                 }
             }
@@ -454,6 +564,35 @@ struct ReleaseTab: View {
             Text(summary)
         }
     }
+
+    private var steps: [FlowStep] {
+        let configured = targetVersion != nil
+        let previewState: StepState
+        let previewDetail: String
+        if let job = previewJob {
+            if !previewIsCurrent {
+                (previewState, previewDetail) = (.warning, "Options changed since the last preview")
+            } else if job.status.isActive {
+                (previewState, previewDetail) = (.running, "Checking the tree, toolchain and keys…")
+            } else if job.status == .succeeded && job.releaseResult?.ok == true {
+                (previewState, previewDetail) = (.done, "Preflight passed")
+            } else {
+                (previewState, previewDetail) = (.failed, job.releaseResult?.error ?? job.failure ?? "Preflight failed")
+            }
+        } else {
+            (previewState, previewDetail) = (configured ? .current : .upcoming, "A dry run checks everything first")
+        }
+        let building = model.jobs.hasActiveJob(for: project.id, kinds: [.build])
+        return [
+            FlowStep(title: "Choose", detail: configured ? "\(local?.version ?? "?") → \(targetVersion ?? "?") · \(platformName)" : "Pick a version",
+                     systemImage: "slider.horizontal.3", state: configured ? .done : .current),
+            FlowStep(title: "Preview", detail: previewDetail, systemImage: "eye", state: previewState),
+            FlowStep(title: "Release", detail: building ? "A build is running" : canRun ? "Ready: confirm to start" : "Unlocks after a passing preview",
+                     systemImage: "paperplane", state: building ? .running : canRun ? .current : .upcoming),
+        ]
+    }
+
+    private var platformName: String { platform == "all" ? "iOS + Android" : platform == "ios" ? "iOS" : "Android" }
 
     private var summary: String {
         let v = targetVersion ?? "the new version"
@@ -519,24 +658,43 @@ struct PreviewResultView: View {
     var body: some View {
         switch job.status {
         case .queued, .running, .cancelling:
-            ProgressView("Running preflight…").controlSize(.small)
+            HStack(spacing: 8) {
+                ProgressView().controlSize(.small)
+                Text("Running preflight…").font(.geist(.callout)).foregroundStyle(.secondary)
+            }
         default:
             if let result = job.releaseResult {
                 if result.ok {
-                    Label("Preflight passed: \(result.previousVersion ?? "?") → \(result.version ?? "?")", systemImage: "checkmark.seal.fill")
-                        .foregroundStyle(.green)
+                    Notice(.success, "Preflight passed: \(result.previousVersion ?? "?") → \(result.version ?? "?")",
+                           message: "Run Release is unlocked for these exact options.", systemImage: "checkmark.seal.fill")
                 } else {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Label(result.error ?? "Preflight failed", systemImage: "xmark.octagon.fill").foregroundStyle(.red)
-                        ForEach(result.preflightProblems ?? [], id: \.self) { problem in
-                            Text("• \(problem)").font(.callout)
-                        }
-                    }
+                    Notice(.danger, result.error ?? "Preflight failed",
+                           message: (result.preflightProblems ?? []).map { "• \($0)" }.joined(separator: "\n"))
                 }
             } else {
-                Label("No result from the script (\(job.failure ?? job.status.rawValue)).", systemImage: "exclamationmark.triangle")
-                    .foregroundStyle(.orange)
+                Notice(.danger, "No result from the script", message: job.failure ?? job.status.rawValue.capitalized)
             }
+        }
+    }
+}
+
+/// Shown in place of a tab when the repo is missing the script it runs.
+struct MissingScriptView: View {
+    @Environment(AppModel.self) private var model
+    let project: Project
+    let script: String
+    let systemImage: String
+    let purpose: String
+
+    var body: some View {
+        ContentUnavailableView {
+            Label("scripts/\(script) isn't in this repo", systemImage: systemImage)
+        } description: {
+            Text("\(purpose) Harbor can write its release scripts into the repo for you.")
+        } actions: {
+            Button("Set Up Scripts in Settings", systemImage: "wand.and.stars") { model.projectTabs[project.id] = .settings }
+                .buttonStyle(.borderedProminent)
+                .help("Open Settings → Release scripts to add the missing files")
         }
     }
 }
