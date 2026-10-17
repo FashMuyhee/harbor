@@ -160,7 +160,7 @@ Found and fixed: the Finder-launch PATH has no `npx`/`eas`, because fnm only liv
 - **OTA tab**: Reset (whole form, changes, review, preview), Clear in Changes (loaded changes + review), and on the review card **Ask Again** (re-reads changes, new review) and Dismiss. Preview sections have Clear. Release tab has Reset too. Disabled Publish OTA / Run Release are dimmed (prominent buttons kept their tint).
 - **Apply Suggestions verified** in the app: a live review of main → preview (high risk: no 2.1.2 tag, so no diff) filled the message, left critical off and set rollout 10%. The resulting dry run failed as designed: "2.1.2 hasn't been released (no tag v2.1.2)".
 - Removing a project, a store key or the Expo token now asks in an alert.
-- New app icon: an anchor whose shank is a release arrow, on an azure-to-navy squircle (`tools/make-app-icon.swift`; `--preview <png>` renders one 1024 px image).
+- New app icon: the "Ascend" mark (a rising chevron over a launch pad) on a frosted-glass teal squircle; accent colour is teal (#0D9488 light, #2DD4BF dark) (`tools/make-app-icon.swift`; `--preview <png>` renders one 1024 px image).
 
 **Still not verified:** a real release run, a real OTA publish, the quit guard dialog.
 
