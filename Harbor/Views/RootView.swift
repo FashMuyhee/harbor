@@ -119,6 +119,8 @@ private struct SidebarProjectRow: View {
 struct OverviewView: View {
     @Environment(AppModel.self) private var model
     @AppStorage("harbor.showGuide") private var showGuide = true
+    /// Each app card's height, so the Add card can match them.
+    @State private var cardHeights: [UUID: CGFloat] = [:]
     let projects: [Project]
     let addProject: () -> Void
 
@@ -141,8 +143,9 @@ struct OverviewView: View {
                         LazyVGrid(columns: [GridItem(.adaptive(minimum: 380), spacing: 18)], spacing: 18) {
                             ForEach(projects) { project in
                                 ProjectCard(project: project) { model.selection = .project(project.id) }
+                                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { cardHeights[project.id] = $0 }
                             }
-                            AddAppCard(action: addProject)
+                            AddAppCard(height: projects.compactMap { cardHeights[$0.id] }.max() ?? 230, action: addProject)
                         }
                     }
                     .padding(.horizontal, 32)
@@ -188,23 +191,42 @@ struct OverviewView: View {
         let running = model.jobs.jobs.filter(\.status.isActive).count
         let problems = projects.filter { model.status.errors[$0.id] != nil }.count
         let failedToday = model.jobs.jobs.filter { $0.status == .failed && ($0.startedAt ?? $0.queuedAt) > .now.addingTimeInterval(-86_400) }.count
-        let lastOTA = projects.compactMap { p in model.status.reports[p.id]?.lastOTA.map { (p.name, $0) } }
+        let lastOTA = projects.compactMap { p in model.status.reports[p.id]?.lastOTA.map { (p, $0) } }
             .max { ($0.1.createdAt ?? "") < ($1.1.createdAt ?? "") }
+        let latestFailure = model.jobs.jobs.last { $0.status == .failed && ($0.startedAt ?? $0.queuedAt) > .now.addingTimeInterval(-86_400) }
+        let erroredProject = projects.first { model.status.errors[$0.id] != nil }
         return HStack(spacing: 14) {
             StatTile(title: "Apps", value: "\(projects.count)", detail: platformsSummary, systemImage: "app.badge", tone: .accent)
             StatTile(title: "Jobs", value: "\(running)", detail: running == 0 ? "Nothing running" : "running or queued",
-                     systemImage: "terminal", tone: running > 0 ? .info : .neutral)
-                .onTapGesture { model.selection = .jobs }
-                .help("Open Jobs")
+                     systemImage: "terminal", tone: running > 0 ? .info : .neutral,
+                     actionHelp: "Open Jobs to see live logs and history") { model.selection = .jobs }
             StatTile(title: "Needs attention", value: "\(problems + failedToday)",
                      detail: problems + failedToday == 0 ? "All clear" : [problems > 0 ? "\(problems) status error\(problems == 1 ? "" : "s")" : nil,
                                                                           failedToday > 0 ? "\(failedToday) failed job\(failedToday == 1 ? "" : "s") today" : nil]
                         .compactMap(\.self).joined(separator: " · "),
                      systemImage: problems + failedToday == 0 ? "checkmark.shield" : "exclamationmark.triangle",
-                     tone: problems + failedToday == 0 ? .success : .danger)
+                     tone: problems + failedToday == 0 ? .success : .danger,
+                     actionHelp: latestFailure.map { "Open the latest failed job: \($0.title)" }
+                        ?? erroredProject.map { "Open \($0.name) to see its status error" }
+                        ?? "Nothing needs attention. Open Jobs to see the history") {
+                if let latestFailure {
+                    model.showJob(latestFailure)
+                } else if let erroredProject {
+                    model.projectTabs[erroredProject.id] = .status
+                    model.selection = .project(erroredProject.id)
+                } else {
+                    model.selection = .jobs
+                }
+            }
             StatTile(title: "Latest OTA", value: lastOTA?.1.ageText ?? "—",
-                     detail: lastOTA.map { "\($0.0) · \($0.1.branch)" } ?? "No updates published yet",
-                     systemImage: "bolt.fill", tone: .warning)
+                     detail: lastOTA.map { "\($0.0.name) · \($0.1.branch)" } ?? "No updates published yet",
+                     systemImage: "bolt.fill", tone: .warning,
+                     actionHelp: lastOTA.map { "Open \($0.0.name)'s OTA updates" }) {
+                if let project = lastOTA?.0 {
+                    model.projectTabs[project.id] = .status
+                    model.selection = .project(project.id)
+                }
+            }
         }
     }
 
@@ -221,8 +243,25 @@ struct StatTile: View {
     let detail: String
     let systemImage: String
     var tone: Tone = .accent
+    /// What a click does, as a tooltip. A tile with no help isn't clickable.
+    var actionHelp: String?
+    var action: (() -> Void)?
+    @State private var hovering = false
 
     var body: some View {
+        if let action, let actionHelp {
+            Button(action: action) { tile(clickable: true) }
+                .buttonStyle(.plain)
+                .onHover { hovering = $0 }
+                .help(actionHelp)
+                .accessibilityHint(actionHelp)
+                .animation(.smooth(duration: 0.18), value: hovering)
+        } else {
+            tile(clickable: false).help(detail)
+        }
+    }
+
+    private func tile(clickable: Bool) -> some View {
         HStack(spacing: 12) {
             IconBadge(systemImage: systemImage, tone: tone, size: 36)
             VStack(alignment: .leading, spacing: 1) {
@@ -233,10 +272,16 @@ struct StatTile: View {
                     .lineLimit(1)
             }
             Spacer(minLength: 0)
+            if clickable {
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(hovering ? AnyShapeStyle(.tint) : AnyShapeStyle(.tertiary))
+                    .offset(x: hovering ? 2 : 0)
+            }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .surface(radius: Radius.large, padding: 14)
-        .help(detail)
+        .surface(radius: Radius.large, padding: 14, highlighted: hovering)
+        .contentShape(.rect(cornerRadius: Radius.large))
     }
 }
 
@@ -324,6 +369,8 @@ private struct WelcomeView: View {
 }
 
 private struct AddAppCard: View {
+    /// The app cards' height, so the grid lines up.
+    let height: CGFloat
     let action: () -> Void
     @State private var hovering = false
 
@@ -338,7 +385,8 @@ private struct AddAppCard: View {
                 Text("Add another app").font(.geist(.callout, .semibold))
                 Text("Choose an Expo repo").font(.geist(.caption)).foregroundStyle(.secondary)
             }
-            .frame(maxWidth: .infinity, minHeight: 230)
+            .frame(maxWidth: .infinity)
+            .frame(height: height)
             .background(
                 RoundedRectangle(cornerRadius: Radius.xl, style: .continuous)
                     .strokeBorder(style: StrokeStyle(lineWidth: 1.2, dash: [6, 5]))
