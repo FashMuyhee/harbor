@@ -348,16 +348,9 @@ struct AddProjectSheet: View {
     private var checkStep: some View {
         VStack(alignment: .leading, spacing: 14) {
             if detecting {
-                HStack(spacing: 12) {
-                    ProgressView().controlSize(.small)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Reading \(repoURL?.lastPathComponent ?? "the repo")…").font(.geist(.callout, .semibold))
-                        Text("Running npx expo config and looking at eas.json. This takes a few seconds.")
-                            .font(.geist(.caption)).foregroundStyle(.secondary)
-                    }
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .surface(radius: Radius.medium, padding: 14)
+                LoadingView("Reading \(repoURL?.lastPathComponent ?? "the repo")…",
+                            detail: "Running npx expo config and looking at eas.json. This takes a few seconds.")
+                    .surface(radius: Radius.medium, padding: 14)
             } else {
                 let problems = checks.filter { $0.tone == .danger }.count
                 let notes = checks.filter { $0.tone == .warning }.count

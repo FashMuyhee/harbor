@@ -211,6 +211,35 @@ struct Notice<Actions: View>: View {
 // MARK: - Icon buttons
 
 /// An icon-only button. The tooltip is required: every bare icon says what it does.
+/// A spinner with what's loading, centered in the space it's given. For a
+/// spinner beside a control (a toolbar, a row, a Cancel button) use a plain
+/// `ProgressView` instead.
+struct LoadingView: View {
+    let title: String
+    var detail: String?
+
+    init(_ title: String, detail: String? = nil) {
+        self.title = title
+        self.detail = detail
+    }
+
+    var body: some View {
+        VStack(spacing: 10) {
+            ProgressView().controlSize(.small)
+            VStack(spacing: 3) {
+                Text(title).font(.geist(.callout, .medium)).foregroundStyle(.secondary)
+                if let detail {
+                    Text(detail).font(.geist(.caption)).foregroundStyle(.tertiary)
+                }
+            }
+            .multilineTextAlignment(.center)
+            .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}
+
 struct IconButton: View {
     let label: String
     let systemImage: String

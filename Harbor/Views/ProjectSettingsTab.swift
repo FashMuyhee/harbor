@@ -414,7 +414,7 @@ struct ProjectScriptsSection: View {
                         .help(plan.missing.isEmpty ? "Nothing is missing" : "Write the missing files, configured from this repo")
                 }
             } else {
-                ProgressView("Checking the repo…").controlSize(.small)
+                LoadingView("Checking the repo…")
             }
         } header: {
             FormHeader(title: "Release scripts", systemImage: "doc.badge.gearshape", subtitle: "The scripts Harbor runs in the repo")

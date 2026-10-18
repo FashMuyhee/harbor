@@ -193,12 +193,8 @@ struct StatusTab: View {
                 }
 
                 if report == nil && model.status.loading.contains(project.id) {
-                    HStack(spacing: 10) {
-                        ProgressView().controlSize(.small)
-                        Text("Reading the repo and EAS (scripts/status.sh)…").font(.geist(.callout)).foregroundStyle(.secondary)
-                    }
-                    .frame(maxWidth: .infinity)
-                    .surface(radius: Radius.medium, padding: 14)
+                    LoadingView("Reading the repo and EAS…", detail: "scripts/status.sh")
+                        .surface(radius: Radius.medium, padding: 14)
                 }
 
                 HStack(alignment: .top, spacing: 18) {
@@ -659,10 +655,7 @@ struct PreviewResultView: View {
     var body: some View {
         switch job.status {
         case .queued, .running, .cancelling:
-            HStack(spacing: 8) {
-                ProgressView().controlSize(.small)
-                Text("Running preflight…").font(.geist(.callout)).foregroundStyle(.secondary)
-            }
+            LoadingView("Running preflight…")
         default:
             if let result = job.releaseResult {
                 if result.ok {

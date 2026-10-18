@@ -62,7 +62,7 @@ struct PromoteSheet: View {
     @ViewBuilder
     private var content: some View {
         if previewJob == nil || previewJob?.status.isActive == true {
-            ProgressView("Comparing \(from) and \(to)…").controlSize(.small)
+            LoadingView("Comparing \(from) and \(to)…")
         } else if let result {
             if !result.ok {
                 Notice(.danger, result.error ?? "Couldn't check the branches",
