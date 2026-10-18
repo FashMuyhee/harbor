@@ -207,9 +207,12 @@ The Overview cards now show live store versions next to your local version.
 
 ### 5. Promote dev → main
 
-The **Promote dev → main** button in the app header shows the commits, whether
-it will fast-forward or merge, and any native changes (which would block OTAs
-from `main` until the next store release). Confirm to push.
+The **Promote dev → main** button in the app header checks whether `dev` has
+commits `main` doesn't. If it doesn't, there's nothing to promote. If it does,
+it lists them and says whether `main` fast-forwards or gets a merge commit
+(a conflict is caught here, before you confirm). Confirm to push. Your local
+`dev` is used, unpushed commits included. Native changes don't stop a
+promotion: they're checked when you publish an OTA from `main`.
 
 ## Battery and resource use
 

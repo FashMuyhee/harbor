@@ -1,7 +1,8 @@
 import SwiftUI
 
-/// Promote dev → main: a dry run shows what would move and whether it brings
-/// native changes, then one confirmed click pushes it (scripts/promote.sh).
+/// Promote dev → main: a dry run shows the commits on dev that main doesn't
+/// have and whether it's a fast-forward or a merge, then one confirmed click
+/// moves them (scripts/promote.sh). Native changes are ota.sh's concern.
 struct PromoteSheet: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
@@ -103,7 +104,6 @@ struct PromoteSheet: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
                     }
                     .frame(maxHeight: 220)
-                    nativeNote(result)
                 }
             }
         } else {
@@ -145,26 +145,6 @@ struct PromoteSheet: View {
             .font(.geist(.caption))
             .foregroundStyle(.secondary)
             .fixedSize(horizontal: false, vertical: true)
-        }
-    }
-
-    @ViewBuilder
-    private func nativeNote(_ result: PromoteResult) -> some View {
-        if let native = result.native {
-            VStack(alignment: .leading, spacing: 8) {
-                NativeVerdictRow(target: native).font(.geist(.callout, .medium))
-                if native.isNative {
-                    Text("After this, OTAs from \(to) are blocked until the next store release. Fixes for live users go out as hotfixes (OTA → Hotfix a release).")
-                        .font(.geist(.caption)).foregroundStyle(.secondary)
-                }
-                NativeChangesList(changes: native.changes, limit: 6)
-            }
-            .padding(10)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background((native.isNative ? Tone.warning : Tone.success).color.opacity(0.08), in: .rect(cornerRadius: Radius.medium))
-        } else if result.lastRelease == nil {
-            Label("No release tag yet, so there's no store build to compare with.", systemImage: "info.circle")
-                .font(.geist(.caption)).foregroundStyle(.secondary)
         }
     }
 

@@ -144,7 +144,7 @@ An environment variable of the same name overrides the file.
 An OTA can only replace JavaScript and assets. Whether a change needs a new
 store build is decided by Expo's native fingerprint (`@expo/fingerprint`),
 never by guessing from file names. `native-check.sh` (Harbor's **Native
-check**), `ota.sh` and `promote.sh` all compare the code that would ship with
+check**) and `ota.sh` compare the code that would ship with
 the fingerprint of the store build (tag `vX.Y.Z`) and list every source that
 differs, with the commits that changed it.
 
@@ -207,7 +207,9 @@ branch or pushes.
   (unpushed commits on local `<base>` go out too). If local `<dev>` is only
   behind `origin/<dev>`, `origin/<dev>` is promoted; if they've diverged it
   stops so you can pull first. Uncommitted changes are reported, not promoted.
-  It's a fast-forward when possible, else a merge in `.worktrees/promote`.
+  It's a fast-forward when possible, else a merge in `.worktrees/promote`;
+  a dry run tries the merge first, so conflicts show before you confirm.
+  It doesn't check native changes: `ota.sh` does that when you publish.
   Every push names an exact commit, so a concurrent push is rejected, not
   overwritten. Your checkout is never touched.
 

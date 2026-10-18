@@ -212,10 +212,7 @@ struct PromoteResult: Decodable, Sendable {
     var to: String
     var fastForward: Bool
     var pushed: Bool
-    var lastRelease: String?
     var commits: [Commit]
-    /// Whether <to> after the promotion has native changes since lastRelease.
-    var native: NativeCheck.Target?
     var conflicts: [String]
     /// "local" or "origin": which copy of each branch was used. Missing from
     /// an older promote.sh.

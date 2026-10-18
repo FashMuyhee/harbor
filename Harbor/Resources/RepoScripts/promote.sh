@@ -20,12 +20,8 @@
 # Uncommitted changes can't be promoted; they're reported so you can commit
 # them first.
 #
-# Also reports, exactly (Expo's native fingerprint, via native-check.sh),
-# whether <to> as it will be after the promotion has native changes since its
-# last release tag. The would-be merge is checked as a temporary commit, so a
-# merge is covered too. If it's native, OTAs from <to> are blocked until the
-# next store release, and fixes for the live version go out as cherry-pick
-# hotfixes (scripts/ota.sh --targets).
+# Native changes don't matter here: promoting just moves what's on <from> to
+# <to>. ota.sh checks them when something is published from <to>.
 #
 # Logs go to stderr. The last stdout line is always `RESULT_JSON:{...}`.
 set -euo pipefail
@@ -63,10 +59,9 @@ STAGE=preflight
 START=$SECONDS
 TMP="$(mktemp -d)"
 WT="$ROOT/.worktrees/promote"
-FROM_COMMIT="" TO_COMMIT="" NEW_HEAD="" FF=false PUSHED=false LAST_TAG=""
+FROM_COMMIT="" TO_COMMIT="" NEW_HEAD="" FF=false PUSHED=false
 FROM_SOURCE=origin TO_SOURCE=origin FROM_UNPUSHED=0 FROM_BEHIND=0 TO_UNPUSHED=0 UNCOMMITTED=0 CHECKED_OUT=""
 echo '[]' >"$TMP/commits.json"
-echo 'null' >"$TMP/native.json"
 echo '[]' >"$TMP/conflicts.json"
 
 str_or_null() { if [[ -n "$1" ]]; then jq -Rn --arg s "$1" '$s'; else echo null; fi; }
@@ -82,16 +77,15 @@ emit_result() {
     --arg from "$FROM" --arg to "$TO" \
     --argjson fromCommit "$(str_or_null "$FROM_COMMIT")" --argjson toCommit "$(str_or_null "$TO_COMMIT")" \
     --argjson newHead "$(str_or_null "$NEW_HEAD")" --argjson fastForward "$FF" --argjson pushed "$PUSHED" \
-    --argjson lastRelease "$(str_or_null "$LAST_TAG")" \
     --arg fromSource "$FROM_SOURCE" --arg toSource "$TO_SOURCE" \
     --argjson fromUnpushed "$FROM_UNPUSHED" --argjson fromBehind "$FROM_BEHIND" --argjson toUnpushed "$TO_UNPUSHED" \
     --argjson uncommitted "$UNCOMMITTED" --argjson checkedOut "$(str_or_null "$CHECKED_OUT")" \
-    --slurpfile commits "$TMP/commits.json" --slurpfile native "$TMP/native.json" \
+    --slurpfile commits "$TMP/commits.json" \
     --slurpfile conflicts "$TMP/conflicts.json" \
     --argjson durationSec "$((SECONDS - START))" \
-    '{$ok, $error, $dryRun, $from, $to, $fromCommit, $toCommit, $newHead, $fastForward, $pushed, $lastRelease,
+    '{$ok, $error, $dryRun, $from, $to, $fromCommit, $toCommit, $newHead, $fastForward, $pushed,
       $fromSource, $toSource, $fromUnpushed, $fromBehind, $toUnpushed, $uncommitted, $checkedOut,
-      commits: $commits[0], native: $native[0],
+      commits: $commits[0],
       conflicts: $conflicts[0], $durationSec}')"
   if [[ -d "$WT" ]]; then git worktree remove --force "$WT" >/dev/null 2>&1 || true; fi
   rmdir "$ROOT/.worktrees" 2>/dev/null || true
@@ -103,19 +97,6 @@ trap 'exit 143' TERM
 trap 'exit 130' INT
 
 fail() { FAIL_REASON="$1"; log "✗ $1"; exit 1; }
-
-# native_after <commit>: whether <commit> (what <to> will be) has native changes
-# since $LAST_TAG, from native-check.sh. Writes {verdict, against, changes,
-# error} to $TMP/native.json.
-native_after() {
-  local out
-  if out="$("$ROOT/scripts/native-check.sh" --ref "$1" --against "${LAST_TAG#v}" --worktree promote-check)" &&
-     jq -e '.targets[0]' <<<"$out" >/dev/null 2>&1; then
-    jq -c --arg against "$LAST_TAG" '.targets[0] | {verdict, against: $against, changes, error}' <<<"$out" >"$TMP/native.json"
-  else
-    jq -cn --arg against "$LAST_TAG" '{verdict: "error", against: $against, changes: [], error: "native-check.sh failed"}' >"$TMP/native.json"
-  fi
-}
 
 # ── Preflight ────────────────────────────────────────────────────────────────
 section "Preflight"
@@ -186,33 +167,15 @@ if git merge-base --is-ancestor "$TO_COMMIT" "$FROM_COMMIT"; then
   ok "$TO can fast-forward to $FROM (no merge commit)"
 else
   log "! $TO has $(git rev-list --count "$FROM_COMMIT..$TO_COMMIT") commit(s) $FROM doesn't; a merge commit will be made"
-fi
-
-LAST_TAG="$(git tag -l 'v[0-9]*.[0-9]*.[0-9]*' --sort=-v:refname --merged "$TO_COMMIT" | sed -n 1p)"
-if [[ -n "$LAST_TAG" ]]; then
-  # What <to> will be: <from> itself on a fast-forward, else the merge, built
-  # as an unreferenced commit (no branch moves). A conflicting merge can't be
-  # checked; the merge step below stops on it anyway.
-  AFTER="$FROM_COMMIT"
-  if [[ "$FF" != true ]]; then
-    AFTER=""
-    if TREE="$(git merge-tree --write-tree "$TO_COMMIT" "$FROM_COMMIT" 2>/dev/null | sed -n 1p)" && [[ -n "$TREE" ]]; then
-      AFTER="$(git commit-tree "$TREE" -p "$TO_COMMIT" -p "$FROM_COMMIT" -m "Preview: merge $FROM into $TO")"
-    fi
+  # A trial merge (no worktree, no branch moves), so a dry run finds conflicts
+  # before anyone confirms.
+  if ! MERGE_OUT="$(git merge-tree --write-tree --name-only --no-messages "$TO_COMMIT" "$FROM_COMMIT" 2>/dev/null)"; then
+    sed -n '2,$p' <<<"$MERGE_OUT" | jq -R -s 'split("\n") | map(select(length > 0))' >"$TMP/conflicts.json"
+    log "Conflicting files:"
+    jq -r '.[] | "    \(.)"' "$TMP/conflicts.json" >&2
+    fail "merging $FROM into $TO conflicts; resolve it in a pull request, then promote again"
   fi
-  if [[ -n "$AFTER" ]]; then
-    log "Checking native changes since $LAST_TAG (Expo fingerprint)…"
-    native_after "$AFTER"
-    case "$(jq -r .verdict "$TMP/native.json")" in
-      same) ok "no native changes since $LAST_TAG: OTAs from $TO stay possible" ;;
-      gitignore-only) ok "only .gitignore differs from $LAST_TAG (not native): OTAs from $TO stay possible" ;;
-      native)
-        log "! after this, $TO has native changes since $LAST_TAG, so OTAs from $TO are blocked until the next"
-        log "  store release; hotfix ${LAST_TAG#v} with cherry-picks instead. What changed:"
-        jq -r '.changes[] | select(.category | startswith(".gitignore") | not) | "    • \(.category): \(.detail)"' "$TMP/native.json" | sed -n 1,20p >&2 ;;
-      *) log "! couldn't check native changes since $LAST_TAG: $(jq -r '.error // "unknown error"' "$TMP/native.json")" ;;
-    esac
-  fi
+  ok "merges cleanly"
 fi
 
 if [[ "$YES" != 1 && "$DRY_RUN" != 1 ]]; then
