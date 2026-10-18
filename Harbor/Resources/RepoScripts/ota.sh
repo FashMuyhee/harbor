@@ -31,12 +31,18 @@
 #                   blocked before publishing
 #   --branch        base branch for --current/--force-runtime (default
 #                   $HARBOR_BASE_BRANCH, main)
-#   --dry-run       check everything and print every command; change nothing
+#   --dry-run       check everything and print every command; publish, push and
+#                   branch nothing. The native fingerprint check still runs for
+#                   real (in a detached .worktrees/ checkout), so a dry run that
+#                   passes means the real run's check passes too
 #   --yes           don't ask before publishing (needed when stdin isn't a terminal)
 #
 # Each update is labelled <runtime>+ota.<n> (n = updates already on that channel
 # and runtime + 1) and its message is "<label> — <message>", which status.sh
 # parses. Logs go to stderr; the last stdout line is always `RESULT_JSON:{...}`.
+# Each update's `fingerprint` there is match, gitignore-only (the only change
+# since the store build is .gitignore, which Expo hashes but can't affect the
+# native build), mismatch (blocked), skipped or unchecked.
 # EAS CLI and settings: see lib/harbor-common.sh.
 set -euo pipefail
 
@@ -414,14 +420,82 @@ check_fingerprint() {
     R_FP[$i]=match
     return 0
   fi
+  (cd "$wt" && npx --no-install @expo/fingerprint fingerprint:diff "$cache" "$TMP/fp-current.json" 2>/dev/null) >"$TMP/fp-diff.json" || true
+  # Expo hashes .gitignore only to tell generated ios/ android/ (CNG) from
+  # committed ones. Un-ignoring them in a clean checkout would add their own
+  # sources to the diff, so a diff of nothing but .gitignore files can't change
+  # the native build. Anything else, or a diff we can't read, still blocks.
+  if jq -e '[.[]? | [.source, .addedSource, .removedSource, .beforeSource, .afterSource] | map(select(. != null))] as $d
+      | ($d | length) > 0 and ($d | all(length > 0 and all(.type == "file" and ((.filePath // "") | test("(^|/)\\.gitignore$")))))' \
+      "$TMP/fp-diff.json" >/dev/null 2>&1; then
+    ok "native fingerprint differs from v$rt only in .gitignore, which doesn't change the native build"
+    R_FP[$i]=gitignore-only
+    return 0
+  fi
   R_FP[$i]=mismatch
   log "✗ Native fingerprint differs from the v$rt store build: this needs a new store release, not an OTA."
   log "  What changed (Expo fingerprint diff):"
-  (cd "$wt" && npx --no-install @expo/fingerprint fingerprint:diff "$cache" "$TMP/fp-current.json" 2>/dev/null) |
-    jq -r '.[]? | "  • \(.op // "changed") \((.source // .addedSource // .removedSource // .afterSource // .beforeSource // {}) as $s | ($s.type // "?") + " " + ($s.filePath // $s.id // $s.name // ""))"' 2>/dev/null |
-    sed -n 1,25p >&2 || true
+  jq -r '.[]? | "  • \(.op // "changed") \((.source // .addedSource // .removedSource // .afterSource // .beforeSource // {}) as $s | ($s.type // "?") + " " + ($s.filePath // $s.id // $s.name // ""))"' \
+    "$TMP/fp-diff.json" 2>/dev/null | sed -n 1,25p >&2 || true
   return 1
 }
+
+# real <cmd...>: run a function for real during --dry-run. Only for local,
+# read-only work (detached worktrees, dependency installs, fingerprints).
+real() {
+  local saved="$DRY_RUN" status=0
+  DRY_RUN=0
+  "$@" || status=$?
+  DRY_RUN="$saved"
+  return "$status"
+}
+
+# prepare_check_worktree <index>: for --dry-run, a detached checkout of exactly
+# what a real run would publish (the ref plus any cherry-picks), so the native
+# fingerprint check runs for real. Creates no branches and pushes nothing.
+# --current reuses the real run's .worktrees/current (also detached).
+prepare_check_worktree() {
+  local i="$1" ref="${R_REF[$1]}" wt sha
+  if [[ "${R_TARGET[$i]}" == current || "$FORCE" == 1 ]]; then
+    wt="$ROOT/.worktrees/current"
+    if [[ -d "$wt" && -n "$(git -C "$wt" status --porcelain --untracked-files=no)" ]]; then
+      log "$wt has uncommitted changes; clean it up or remove it (git worktree remove)."
+      return 1
+    fi
+  else
+    wt="$ROOT/.worktrees/check-${R_TARGET[$i]}"
+    # Harbor's own scratch checkout: drop a previous run's cherry-picks.
+    if [[ -d "$wt" ]]; then git -C "$wt" cherry-pick --abort >/dev/null 2>&1 || true; git -C "$wt" reset --quiet --hard; fi
+  fi
+  mkdir -p "$ROOT/.worktrees"
+  log "(dry run: checking the native fingerprint in ${wt#"$ROOT"/})"
+  if [[ -d "$wt" ]]; then git -C "$wt" checkout --quiet --detach "$ref" || return 1
+  else git worktree add --quiet --detach "$wt" "$ref" || return 1; fi
+  for sha in ${CHERRIES[@]+"${CHERRIES[@]}"}; do
+    if ! git -C "$wt" cherry-pick -x "$sha" >/dev/null 2>&1; then
+      git -C "$wt" cherry-pick --abort >/dev/null 2>&1 || true
+      log "✗ Cherry-pick of $sha onto ${R_REF[$i]} conflicts; a real run would stop here."
+      return 1
+    fi
+  done
+  R_WT[$i]="$wt"
+  install_deps "$wt" &&
+    for f in $HARBOR_LOCAL_FILES; do
+      if [[ -f "$ROOT/$f" && ! -e "$wt/$f" ]]; then cp -p "$ROOT/$f" "$wt/$f"; fi
+    done
+}
+
+# blocked_hint <index>: what to do when --current can't go out as an OTA.
+blocked_hint() {
+  [[ "${R_TARGET[$1]}" == current ]] || return 0
+  log ""
+  log "$BASE has native changes the ${R_RUNTIME[$1]} store build doesn't have, so it can't go out as an OTA."
+  log "To fix users on ${R_RUNTIME[$1]} now: hotfix it with only the commits you need, e.g."
+  log "  scripts/ota.sh --targets ${R_RUNTIME[$1]} --cherry-pick <sha> --channel $CHANNEL --message \"…\""
+  log "The rest ships in the next store release."
+}
+
+DRY_BLOCKED=0
 
 for i in ${R_TARGET[@]+"${!R_TARGET[@]}"}; do
   v="${R_TARGET[$i]}" wt="${R_WT[$i]}" label="${R_LABEL[$i]}"
@@ -474,16 +548,21 @@ for i in ${R_TARGET[@]+"${!R_TARGET[@]}"}; do
   if [[ "$SKIP_FP" == 1 ]]; then
     :
   elif [[ "$DRY_RUN" == 1 ]]; then
-    log "+ (native fingerprint of ${wt#"$ROOT"/} must equal the v${R_RUNTIME[$i]} build's)"
+    # The check is local and read-only, so a dry run makes it for real: a
+    # dry run that passes means the real run's check passes too.
+    if ! git rev-parse -q --verify "refs/tags/v${R_RUNTIME[$i]}" >/dev/null; then
+      log "(no tag v${R_RUNTIME[$i]}: the fingerprint can't be checked; see preflight)"
+    elif ! real prepare_check_worktree "$i"; then
+      R_STATUS[$i]=failed DRY_BLOCKED=1
+      continue
+    elif ! real check_fingerprint "$i"; then
+      R_STATUS[$i]=blocked DRY_BLOCKED=1
+      blocked_hint "$i"
+      continue
+    fi
   elif ! check_fingerprint "$i"; then
     R_STATUS[$i]=blocked
-    if [[ "$v" == current ]]; then
-      log ""
-      log "$BASE has native changes the ${R_RUNTIME[$i]} store build doesn't have, so it can't go out as an OTA."
-      log "To fix users on ${R_RUNTIME[$i]} now: hotfix it with only the commits you need, e.g."
-      log "  scripts/ota.sh --targets ${R_RUNTIME[$i]} --cherry-pick <sha> --channel $CHANNEL --message \"…\""
-      log "The rest ships in the next store release."
-    fi
+    blocked_hint "$i"
     exit 1
   fi
 
@@ -517,6 +596,7 @@ for i in ${R_TARGET[@]+"${!R_TARGET[@]}"}; do
 done
 
 STAGE=done
+if [[ "$DRY_BLOCKED" == 1 ]]; then STAGE=fingerprint; exit 1; fi
 if [[ "$DRY_RUN" == 1 && ${#PROBLEMS[@]} -gt 0 ]]; then STAGE=preflight; exit 1; fi
 section "Done"
 log "${#R_TARGET[@]} update(s) $([[ $DRY_RUN == 1 ]] && echo planned || echo published) on $CHANNEL in $((SECONDS - START))s."

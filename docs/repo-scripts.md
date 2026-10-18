@@ -146,7 +146,17 @@ An environment variable of the same name overrides the file.
 - **OTAs from the base branch** (`ota.sh --current`) publish
   `origin/<base>` to its own version's runtime, but only while its native
   fingerprint still matches the `v<version>` tag. Native changes need a store
-  release instead.
+  release instead. A `--dry-run` runs this check for real (in a detached
+  `.worktrees/` checkout, publishing and pushing nothing), so a passing dry run
+  means the real run's check passes too.
+- **`.gitignore` doesn't block an OTA.** Expo hashes `.gitignore` because it
+  uses it to tell generated `ios/` and `android/` from committed ones, so
+  editing it (say, adding `.env` patterns) changes the fingerprint. When the
+  diff against the store build contains nothing but `.gitignore` files,
+  `ota.sh` lets the update through (`fingerprint: "gitignore-only"`). Anything
+  else in the diff, or a diff it can't read, still blocks. A
+  `.fingerprintignore` entry would do the same but changes every hash, so it
+  would only apply from the next store release.
 - **Hotfixes** (`ota.sh --targets X.Y.Z --cherry-pick <sha>`) create
   `release/X.Y.Z` from the tag the first time, cherry-pick onto it and push it.
   Later hotfixes reuse the branch. They never fall back to the base branch.

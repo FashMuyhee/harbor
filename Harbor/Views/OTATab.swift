@@ -7,30 +7,33 @@ struct OTATab: View {
 
     enum Source: Hashable { case main, hotfix }
 
-    @State private var platform = "all"
-    @State private var channel = "preview"
-    @State private var source: Source = .main
-    @State private var targets: Set<String> = []
-    @State private var pickedCommits: Set<String> = []
-    @State private var message = ""
-    @State private var critical = false
-    @State private var rollout = 100.0
-    @State private var cherryPicks = ""
-    @State private var forceRuntime = false
-    @State private var forceConfirmation = ""
-    @State private var skipFingerprint = false
-    @State private var showEscapeHatches = false
-    @State private var previewJobID: UUID?
-    @State private var previewArgs: [String] = []
+    /// The form, preview and Claude review live in AppModel's OTADraft for this
+    /// app, so opening a job in Jobs and coming back keeps them. These proxies
+    /// keep the view code reading like plain state.
+    @Bindable var draft: OTADraft
     @State private var confirming = false
 
-    // Changes and Claude review
-    @State private var context: OTAContext?
-    @State private var contextArgs: [String] = []
-    @State private var review: ClaudeReview?
-    @State private var aiTask: Task<Void, Never>?
-    @State private var aiActivity: String?
-    @State private var aiError: String?
+    private var platform: String { get { draft.platform } nonmutating set { draft.platform = newValue } }
+    private var channel: String { get { draft.channel } nonmutating set { draft.channel = newValue } }
+    private var source: Source { get { draft.source } nonmutating set { draft.source = newValue } }
+    private var targets: Set<String> { get { draft.targets } nonmutating set { draft.targets = newValue } }
+    private var pickedCommits: Set<String> { get { draft.pickedCommits } nonmutating set { draft.pickedCommits = newValue } }
+    private var message: String { get { draft.message } nonmutating set { draft.message = newValue } }
+    private var critical: Bool { get { draft.critical } nonmutating set { draft.critical = newValue } }
+    private var rollout: Double { get { draft.rollout } nonmutating set { draft.rollout = newValue } }
+    private var cherryPicks: String { get { draft.cherryPicks } nonmutating set { draft.cherryPicks = newValue } }
+    private var forceRuntime: Bool { get { draft.forceRuntime } nonmutating set { draft.forceRuntime = newValue } }
+    private var forceConfirmation: String { get { draft.forceConfirmation } nonmutating set { draft.forceConfirmation = newValue } }
+    private var skipFingerprint: Bool { get { draft.skipFingerprint } nonmutating set { draft.skipFingerprint = newValue } }
+    private var showEscapeHatches: Bool { get { draft.showEscapeHatches } nonmutating set { draft.showEscapeHatches = newValue } }
+    private var previewJobID: UUID? { get { draft.previewJobID } nonmutating set { draft.previewJobID = newValue } }
+    private var previewArgs: [String] { get { draft.previewArgs } nonmutating set { draft.previewArgs = newValue } }
+    private var context: OTAContext? { get { draft.context } nonmutating set { draft.context = newValue } }
+    private var contextArgs: [String] { get { draft.contextArgs } nonmutating set { draft.contextArgs = newValue } }
+    private var review: ClaudeReview? { get { draft.review } nonmutating set { draft.review = newValue } }
+    private var aiTask: Task<Void, Never>? { get { draft.aiTask } nonmutating set { draft.aiTask = newValue } }
+    private var aiActivity: String? { get { draft.aiActivity } nonmutating set { draft.aiActivity = newValue } }
+    private var aiError: String? { get { draft.aiError } nonmutating set { draft.aiError = newValue } }
 
     private var versions: [String] {
         Array((model.status.reports[project.id]?.git.releasedVersions ?? []).prefix(4))
@@ -138,12 +141,12 @@ struct OTATab: View {
             }
 
             Section {
-                Picker("Platforms", selection: $platform) {
+                Picker("Platforms", selection: $draft.platform) {
                     Text("iOS + Android").tag("all")
                     Text("iOS").tag("ios")
                     Text("Android").tag("android")
                 }
-                Picker("Channel", selection: $channel) {
+                Picker("Channel", selection: $draft.channel) {
                     Text("preview").tag("preview")
                     Text("production").tag("production")
                 }
@@ -158,16 +161,16 @@ struct OTATab: View {
             changesSection
 
             Section {
-                TextField("Message", text: $message, prompt: Text("What changed"), axis: .vertical)
+                TextField("Message", text: $draft.message, prompt: Text("What changed"), axis: .vertical)
                 if message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && hasTargets {
                     Label("A message is required. Draft one from the commits, or ask Claude.", systemImage: "text.cursor")
                         .font(.geist(.caption)).foregroundStyle(.secondary)
                 }
-                Toggle("Critical: apply on this launch", isOn: $critical)
+                Toggle("Critical: apply on this launch", isOn: $draft.critical)
                     .help("Users get the update the moment the app opens, instead of on the next launch")
                 LabeledContent("Rollout") {
                     HStack {
-                        Slider(value: $rollout, in: 1...100, step: 1)
+                        Slider(value: $draft.rollout, in: 1...100, step: 1)
                         Text("\(Int(rollout))%").monospacedDigit().frame(width: 44, alignment: .trailing)
                     }
                 }
@@ -177,16 +180,16 @@ struct OTATab: View {
             }
 
             Section {
-                DisclosureGroup(isExpanded: $showEscapeHatches) {
+                DisclosureGroup(isExpanded: $draft.showEscapeHatches) {
                     Label("Force runtime publishes the current main JS to the selected older runtime(s). Only safe for pure-JS changes that the installed binary can run. A mistake can crash every user on that version.",
                           systemImage: "exclamationmark.triangle.fill")
                         .foregroundStyle(Tone.danger.color)
                         .font(.geist(.callout))
-                    Toggle("Force runtime", isOn: $forceRuntime)
+                    Toggle("Force runtime", isOn: $draft.forceRuntime)
                     if forceRuntime {
-                        TextField("Type \(targets.sorted().joined(separator: ",")) to confirm", text: $forceConfirmation)
+                        TextField("Type \(targets.sorted().joined(separator: ",")) to confirm", text: $draft.forceConfirmation)
                     }
-                    Toggle("Skip the native fingerprint check", isOn: $skipFingerprint)
+                    Toggle("Skip the native fingerprint check", isOn: $draft.skipFingerprint)
                     Text("Only for builds with no v<version> tag to compare against. Without the check, nothing stops an update that needs native code the installed app doesn't have.")
                         .font(.geist(.caption)).foregroundStyle(.secondary)
                 } label: {
@@ -232,6 +235,23 @@ struct OTATab: View {
                 Text("Before publishing, ota.sh compares Expo's native fingerprint with the store build's (tag v<version>) and blocks updates the installed app can't run.")
             }
 
+            if let job = model.jobs.job(id: draft.publishJobID) {
+                Section {
+                    HStack(spacing: 8) {
+                        JobStatusIcon(status: job.status)
+                        Text(job.title).lineLimit(1)
+                        Spacer()
+                        Text(job.status.rawValue.capitalized).font(.geist(.caption)).foregroundStyle(.secondary)
+                        IconButton("Open in Jobs", systemImage: "arrow.up.forward.square", help: "Open this publish run in Jobs") { model.showJob(job) }
+                    }
+                    if let rt = job.otaResult?.blockedCurrentRuntime {
+                        blockedHint(runtime: rt)
+                    }
+                } header: {
+                    FormHeader(title: "Last publish", systemImage: "bolt", subtitle: "The most recent OTA published from this form", tone: .accent)
+                }
+            }
+
             if let job = previewJob {
                 Section {
                     if let rt = job.otaResult?.blockedCurrentRuntime {
@@ -256,7 +276,6 @@ struct OTATab: View {
         } message: {
             Text("\(useCurrent ? "Main" : "Hotfix " + targets.sorted().joined(separator: ", ")) · \(platform)\(cherryPickSHAs.isEmpty ? "" : " · \(cherryPickSHAs.count) cherry-pick(s)") · \(Int(rollout))%\(critical ? " · CRITICAL" : "")\(forceRuntime ? " · FORCE RUNTIME" : "")\(skipFingerprint ? " · NO NATIVE CHECK" : "")")
         }
-        .onDisappear { aiTask?.cancel() }
         .task(id: candidatesKey) { await loadCandidates() }
     }
 
@@ -264,7 +283,7 @@ struct OTATab: View {
 
     private var sourceSection: some View {
         Section {
-            Picker("Source", selection: $source) {
+            Picker("Source", selection: $draft.source) {
                 Text("Main").tag(Source.main)
                 Text("Hotfix a release").tag(Source.hotfix)
             }
@@ -333,7 +352,7 @@ struct OTATab: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
             .frame(maxHeight: candidates.count > 8 ? 220 : nil)
-            TextField("Other commits", text: $cherryPicks, prompt: Text("Optional SHAs from other branches, comma separated"))
+            TextField("Other commits", text: $draft.cherryPicks, prompt: Text("Optional SHAs from other branches, comma separated"))
             Text("The first hotfix for a version creates release/<version> from its tag and pushes it; later ones reuse it.")
                 .font(.geist(.caption)).foregroundStyle(.secondary)
         }
@@ -379,7 +398,7 @@ struct OTATab: View {
     private var changesSection: some View {
         Section {
             HStack(spacing: 10) {
-                Button("Draft from Commits", systemImage: "text.badge.plus") { draft() }
+                Button("Draft from Commits", systemImage: "text.badge.plus") { draftFromCommits() }
                     .disabled(!hasTargets || aiActivity != nil)
                     .help("Write the update message from the commits since the last OTA")
                 Button("Ask Claude", systemImage: "sparkles") { askClaude() }
@@ -433,7 +452,7 @@ struct OTATab: View {
         return loaded
     }
 
-    private func draft() {
+    private func draftFromCommits() {
         runAI {
             let context = try await loadContext()
             if context.draftMessage.isEmpty {
@@ -506,6 +525,7 @@ struct OTATab: View {
         forceConfirmation = ""
         skipFingerprint = false
         showEscapeHatches = false
+        draft.publishJobID = nil
     }
 
     private func apply(_ review: ClaudeReview) {
@@ -526,6 +546,7 @@ struct OTATab: View {
     private func run() {
         let job = model.jobs.enqueue(Job(project: project.ref, kind: .ota, title: "OTA \(channel): \(message.prefix(40))",
                                          script: "scripts/ota.sh", args: args + ["--yes"], extraEnv: extraEnv))
+        draft.publishJobID = job.id
         model.showJob(job)
     }
 }

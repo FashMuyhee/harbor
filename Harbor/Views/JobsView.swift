@@ -138,6 +138,16 @@ struct JobDetailView: View {
     @Environment(AppModel.self) private var model
     let job: Job
 
+    /// The app tab that started this job, while the app is still in Harbor.
+    private var originTab: ProjectTab? {
+        guard model.project(job.project.id) != nil else { return nil }
+        switch job.script {
+        case "scripts/ota.sh": return .ota
+        case "scripts/release.sh": return .release
+        default: return nil
+        }
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             VStack(alignment: .leading, spacing: 12) {
@@ -152,6 +162,12 @@ struct JobDetailView: View {
                         }
                     }
                     Spacer()
+                    if let tab = originTab {
+                        Button("Back to \(tab == .ota ? "OTA" : tab.rawValue)", systemImage: "chevron.backward") {
+                            model.showProject(job.project.id, tab: tab)
+                        }
+                        .help("Back to the \(job.project.name) form this job came from")
+                    }
                     if job.status.isActive {
                         Button("Cancel", systemImage: "stop.fill", role: .destructive) { model.jobs.cancel(job) }
                             .disabled(job.status == .cancelling)

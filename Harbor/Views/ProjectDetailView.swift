@@ -39,7 +39,7 @@ struct ProjectDetailView: View {
                 switch tab {
                 case .status: StatusTab(project: project)
                 case .release: ReleaseTab(project: project)
-                case .ota: OTATab(project: project)
+                case .ota: OTATab(project: project, draft: model.otaDraft(for: project.id))
                 case .settings: ProjectSettingsTab(project: project)
                 }
             }

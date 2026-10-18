@@ -14,6 +14,9 @@ final class AppModel {
     var selectedJobID: UUID?
     /// The tab each app's page last showed, so switching apps keeps your place.
     var projectTabs: [UUID: ProjectTab] = [:]
+    /// Each app's OTA form and runs, created on first use. The drafts are
+    /// observable themselves; the dictionary only hands them out.
+    @ObservationIgnored private var otaDrafts: [UUID: OTADraft] = [:]
 
     /// Status and store data older than this are refreshed in the background.
     static let refreshInterval: TimeInterval = 5 * 60
@@ -107,6 +110,18 @@ final class AppModel {
     func showJob(_ job: Job) {
         selectedJobID = job.id
         selection = .jobs
+    }
+
+    func showProject(_ id: UUID, tab: ProjectTab) {
+        projectTabs[id] = tab
+        selection = .project(id)
+    }
+
+    func otaDraft(for id: UUID) -> OTADraft {
+        if let draft = otaDrafts[id] { return draft }
+        let draft = OTADraft()
+        otaDrafts[id] = draft
+        return draft
     }
 
     func addProject(_ project: Project) {
