@@ -121,7 +121,8 @@ JSON) and exits 0 only on success.
 1. Download `Harbor-<version>.zip` from the
    [latest release](https://github.com/FashMuyhee/harbor/releases/latest).
 2. Unzip it and drag **Harbor.app** to **Applications**.
-3. Harbor is ad-hoc signed, not notarized, so macOS blocks the first launch.
+3. Harbor is signed with its own certificate, not notarized, so macOS blocks
+   the first launch.
    Clear the download quarantine once:
 
    ```bash
@@ -130,8 +131,9 @@ JSON) and exits 0 only on success.
 
    Or open it once, then go to **System Settings → Privacy & Security** and
    click **Open Anyway**.
-4. Open Harbor. When asked, allow Keychain access (**Always Allow**), since
-   that's where your keys are stored.
+4. Open Harbor. Your keys are stored in the Keychain. If an earlier, ad-hoc signed
+   build saved them, macOS asks once per key: click **Always Allow**. Harbor then
+   re-saves the key so it isn't asked again, updates included.
 
 ### Build from source
 
@@ -139,8 +141,12 @@ JSON) and exits 0 only on success.
 git clone https://github.com/FashMuyhee/harbor.git
 ```
 
+Releases are signed with a self-signed **Harbor Code Signing** certificate,
+which you won't have. Build ad-hoc signed instead (the Keychain then asks again
+after each rebuild):
+
 ```bash
-cd harbor && xcodebuild -project Harbor.xcodeproj -scheme Harbor -configuration Release -derivedDataPath build/DerivedData-release build
+cd harbor && xcodebuild -project Harbor.xcodeproj -scheme Harbor -configuration Release -derivedDataPath build/DerivedData-release CODE_SIGN_IDENTITY=- build
 ```
 
 ```bash

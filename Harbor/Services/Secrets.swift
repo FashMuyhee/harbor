@@ -14,8 +14,26 @@ enum Keychain {
             kSecMatchLimit as String: kSecMatchLimitOne,
         ]
         var out: CFTypeRef?
-        guard SecItemCopyMatching(query as CFDictionary, &out) == errSecSuccess else { return nil }
-        return out as? Data
+        guard SecItemCopyMatching(query as CFDictionary, &out) == errSecSuccess, let data = out as? Data else { return nil }
+        adopt(data, account: account)
+        return data
+    }
+
+    /// Bump when Harbor's signing certificate changes.
+    private static let signingGeneration = 1
+    private static let ownedKey = "keychainOwned.\(signingGeneration)"
+    private static var owned: Set<String> {
+        get { Set(UserDefaults.standard.stringArray(forKey: ownedKey) ?? []) }
+        set { UserDefaults.standard.set(Array(newValue), forKey: ownedKey) }
+    }
+
+    /// The login keychain lets the app that created an item read it without
+    /// asking, matched by code signature. Items made by an older (ad-hoc)
+    /// build ask on every launch, so once we've been allowed to read one,
+    /// re-create it: this signature then owns it and the prompts stop.
+    private static func adopt(_ data: Data, account: String) {
+        guard !owned.contains(account) else { return }
+        try? write(data, account: account)
     }
 
     static func write(_ data: Data, account: String) throws {
@@ -24,6 +42,9 @@ enum Keychain {
             kSecAttrService as String: service,
             kSecAttrAccount as String: account,
         ]
+        // An update keeps an old build's item, and its access list, so re-create
+        // items this signature doesn't own yet.
+        if !owned.contains(account) { SecItemDelete(match as CFDictionary) }
         var status = SecItemUpdate(match as CFDictionary, [kSecValueData as String: data] as CFDictionary)
         if status == errSecItemNotFound {
             var add = match
@@ -34,6 +55,7 @@ enum Keychain {
         guard status == errSecSuccess else {
             throw HarborError("Keychain write failed: \(SecCopyErrorMessageString(status, nil) as String? ?? "\(status)")")
         }
+        owned.insert(account)
     }
 
     static func delete(_ account: String) {
