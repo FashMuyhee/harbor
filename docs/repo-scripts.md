@@ -202,9 +202,14 @@ branch or pushes.
 - **Hotfixes** (`ota.sh --targets X.Y.Z --cherry-pick <sha>`) create
   `release/X.Y.Z` from the tag the first time, cherry-pick onto it and push it.
   Later hotfixes reuse the branch. They never fall back to the base branch.
-- **Promotion** (`promote.sh`) moves `origin/<dev>` to `<base>`: a fast-forward
-  when possible, else a merge in `.worktrees/promote`. Your checkout is never
-  touched.
+- **Promotion** (`promote.sh`) is local first: it promotes your local `<dev>`,
+  unpushed commits included, and pushes `<dev>` before moving `<base>`
+  (unpushed commits on local `<base>` go out too). If local `<dev>` is only
+  behind `origin/<dev>`, `origin/<dev>` is promoted; if they've diverged it
+  stops so you can pull first. Uncommitted changes are reported, not promoted.
+  It's a fast-forward when possible, else a merge in `.worktrees/promote`.
+  Every push names an exact commit, so a concurrent push is rejected, not
+  overwritten. Your checkout is never touched.
 
 ## Check it works
 

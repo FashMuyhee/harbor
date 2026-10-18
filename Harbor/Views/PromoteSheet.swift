@@ -53,9 +53,10 @@ struct PromoteSheet: View {
         .confirmationDialog("Push \(result?.commits.count ?? 0) commit(s) from \(from) to \(to)?", isPresented: $confirming, titleVisibility: .visible) {
             Button("Promote") { run() }
         } message: {
-            Text(result?.fastForward == true
+            let pushFirst = (result?.fromUnpushed ?? 0) > 0 ? "Your local \(from) is pushed to origin first. " : ""
+            Text(pushFirst + (result?.fastForward == true
                  ? "\(to) fast-forwards to \(from) on origin. Nothing is rewritten."
-                 : "A merge commit is made and pushed to \(to) on origin.")
+                 : "A merge commit is made and pushed to \(to) on origin."))
         }
     }
 
@@ -68,9 +69,19 @@ struct PromoteSheet: View {
                 Notice(.danger, result.error ?? "Couldn't check the branches",
                        message: result.conflicts.isEmpty ? nil : "Conflicts:\n" + result.conflicts.map { "• \($0)" }.joined(separator: "\n"))
             } else if result.commits.isEmpty {
-                Notice(.success, "\(to) already has everything on \(from)", message: "Nothing to promote.")
+                VStack(alignment: .leading, spacing: 10) {
+                    if (result.uncommitted ?? 0) > 0 {
+                        Notice(.warning, "Nothing committed to promote yet",
+                               message: "\(to) already has every commit on \(from), but \(uncommittedText(result)). Commit them to \(from), then check again.") {
+                            Button("Check Again", systemImage: "arrow.clockwise") { preview() }.controlSize(.small).padding(.top, 4)
+                        }
+                    } else {
+                        Notice(.success, "\(to) already has everything on \(from)", message: "Nothing to promote.")
+                    }
+                }
             } else {
                 VStack(alignment: .leading, spacing: 12) {
+                    localNotes(result)
                     HStack(spacing: 8) {
                         Text("\(result.commits.count) commit\(result.commits.count == 1 ? "" : "s")").font(.geist(.headline))
                         Text(result.fastForward ? "fast-forward" : "merge commit")
@@ -97,6 +108,43 @@ struct PromoteSheet: View {
             }
         } else {
             Notice(.danger, "No result from promote.sh", message: previewJob?.failure ?? "See the log for what went wrong.")
+        }
+    }
+
+    private func uncommittedText(_ result: PromoteResult) -> String {
+        let n = result.uncommitted ?? 0
+        return "\(n) file\(n == 1 ? " has" : "s have") uncommitted changes\(result.checkedOut.map { " on \($0)" } ?? "")"
+    }
+
+    /// What local-first changes about this promotion: unpushed commits that go
+    /// out with it, a local branch that's behind, uncommitted work left out.
+    @ViewBuilder
+    private func localNotes(_ result: PromoteResult) -> some View {
+        let unpushed = result.fromUnpushed ?? 0, behind = result.fromBehind ?? 0
+        let toUnpushed = result.toUnpushed ?? 0, uncommitted = result.uncommitted ?? 0
+        if unpushed + behind + toUnpushed + uncommitted > 0 {
+            VStack(alignment: .leading, spacing: 5) {
+                if unpushed > 0 {
+                    Label("Includes \(unpushed) local commit\(unpushed == 1 ? "" : "s") not on origin/\(from) yet. \(from) is pushed first.",
+                          systemImage: "arrow.up.circle")
+                }
+                if behind > 0 {
+                    Label("Your local \(from) is \(behind) commit\(behind == 1 ? "" : "s") behind origin/\(from); promoting origin/\(from).",
+                          systemImage: "arrow.down.circle")
+                }
+                if toUnpushed > 0 {
+                    Label("Local \(to) has \(toUnpushed) unpushed commit\(toUnpushed == 1 ? "" : "s"); they go out with this.",
+                          systemImage: "arrow.up.circle")
+                }
+                if uncommitted > 0 {
+                    Label("\(uncommittedText(result).prefix(1).uppercased() + uncommittedText(result).dropFirst()). They aren't promoted.",
+                          systemImage: "exclamationmark.triangle")
+                        .foregroundStyle(Tone.warning.color)
+                }
+            }
+            .font(.geist(.caption))
+            .foregroundStyle(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
         }
     }
 

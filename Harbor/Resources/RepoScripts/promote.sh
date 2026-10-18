@@ -7,10 +7,18 @@
 #   --from      default $HARBOR_DEV_BRANCH (dev)
 #   --to        default $HARBOR_BASE_BRANCH (main)
 #
-# Promotes origin/<from> (what's on the remote, not local commits) to <to>:
-# a fast-forward push when <to> is behind, else a merge commit made in
-# .worktrees/promote (this checkout's files are never touched). Stops on a
-# merge conflict without pushing anything.
+# Local first: promotes your local <from> branch, commits not pushed yet
+# included, and pushes it to origin/<from> first. When local <from> is only
+# behind origin/<from>, origin/<from> is promoted (it has everything yours
+# does); when they've diverged it stops, so you can pull first. <to> works the
+# same way: unpushed commits on local <to> go out with the promotion.
+#
+# The promotion is a fast-forward push when <to> is behind, else a merge
+# commit made in .worktrees/promote (this checkout's files are never touched).
+# Every push names an exact commit, so it's rejected rather than merged if
+# someone pushed meanwhile. Stops on a merge conflict without pushing.
+# Uncommitted changes can't be promoted; they're reported so you can commit
+# them first.
 #
 # Also reports, exactly (Expo's native fingerprint, via native-check.sh),
 # whether <to> as it will be after the promotion has native changes since its
@@ -56,6 +64,7 @@ START=$SECONDS
 TMP="$(mktemp -d)"
 WT="$ROOT/.worktrees/promote"
 FROM_COMMIT="" TO_COMMIT="" NEW_HEAD="" FF=false PUSHED=false LAST_TAG=""
+FROM_SOURCE=origin TO_SOURCE=origin FROM_UNPUSHED=0 FROM_BEHIND=0 TO_UNPUSHED=0 UNCOMMITTED=0 CHECKED_OUT=""
 echo '[]' >"$TMP/commits.json"
 echo 'null' >"$TMP/native.json"
 echo '[]' >"$TMP/conflicts.json"
@@ -74,10 +83,14 @@ emit_result() {
     --argjson fromCommit "$(str_or_null "$FROM_COMMIT")" --argjson toCommit "$(str_or_null "$TO_COMMIT")" \
     --argjson newHead "$(str_or_null "$NEW_HEAD")" --argjson fastForward "$FF" --argjson pushed "$PUSHED" \
     --argjson lastRelease "$(str_or_null "$LAST_TAG")" \
+    --arg fromSource "$FROM_SOURCE" --arg toSource "$TO_SOURCE" \
+    --argjson fromUnpushed "$FROM_UNPUSHED" --argjson fromBehind "$FROM_BEHIND" --argjson toUnpushed "$TO_UNPUSHED" \
+    --argjson uncommitted "$UNCOMMITTED" --argjson checkedOut "$(str_or_null "$CHECKED_OUT")" \
     --slurpfile commits "$TMP/commits.json" --slurpfile native "$TMP/native.json" \
     --slurpfile conflicts "$TMP/conflicts.json" \
     --argjson durationSec "$((SECONDS - START))" \
     '{$ok, $error, $dryRun, $from, $to, $fromCommit, $toCommit, $newHead, $fastForward, $pushed, $lastRelease,
+      $fromSource, $toSource, $fromUnpushed, $fromBehind, $toUnpushed, $uncommitted, $checkedOut,
       commits: $commits[0], native: $native[0],
       conflicts: $conflicts[0], $durationSec}')"
   if [[ -d "$WT" ]]; then git worktree remove --force "$WT" >/dev/null 2>&1 || true; fi
@@ -108,22 +121,59 @@ native_after() {
 section "Preflight"
 git fetch --quiet --prune --tags origin 2>/dev/null || fail "couldn't fetch origin"
 ok "fetched origin"
-git rev-parse -q --verify "refs/remotes/origin/$FROM" >/dev/null || fail "origin/$FROM not found"
-git rev-parse -q --verify "refs/remotes/origin/$TO" >/dev/null || fail "origin/$TO not found"
-FROM_COMMIT="$(git rev-parse "origin/$FROM")"
-TO_COMMIT="$(git rev-parse "origin/$TO")"
 
-if git rev-parse -q --verify "refs/heads/$FROM" >/dev/null; then
-  UNPUSHED="$(git rev-list --count "origin/$FROM..$FROM")"
-  [[ "$UNPUSHED" == 0 ]] || log "! local $FROM has $UNPUSHED commit(s) not on origin/$FROM; only what's on origin is promoted"
+# pick <branch>: the commit to use for <branch>, local first. Sets PICK_COMMIT,
+# PICK_SOURCE (local|origin), PICK_AHEAD (local commits not on origin) and
+# PICK_BEHIND (origin commits not local).
+pick() {
+  local branch="$1" has_local=0 has_origin=0
+  PICK_AHEAD=0 PICK_BEHIND=0
+  git rev-parse -q --verify "refs/heads/$branch" >/dev/null && has_local=1
+  git rev-parse -q --verify "refs/remotes/origin/$branch" >/dev/null && has_origin=1
+  if [[ $has_local == 0 && $has_origin == 0 ]]; then fail "no $branch branch, locally or on origin"; fi
+  if [[ $has_local == 0 ]]; then
+    PICK_COMMIT="$(git rev-parse "origin/$branch")" PICK_SOURCE=origin
+    return
+  fi
+  if [[ $has_origin == 0 ]]; then
+    PICK_COMMIT="$(git rev-parse "$branch")" PICK_SOURCE=local PICK_AHEAD="$(git rev-list --count "$branch")"
+    return
+  fi
+  PICK_AHEAD="$(git rev-list --count "origin/$branch..$branch")"
+  PICK_BEHIND="$(git rev-list --count "$branch..origin/$branch")"
+  if [[ "$PICK_AHEAD" != 0 && "$PICK_BEHIND" != 0 ]]; then
+    fail "local $branch and origin/$branch have diverged ($PICK_AHEAD local, $PICK_BEHIND on origin); pull $branch first"
+  fi
+  if [[ "$PICK_AHEAD" != 0 ]]; then
+    PICK_COMMIT="$(git rev-parse "$branch")" PICK_SOURCE=local
+  else
+    PICK_COMMIT="$(git rev-parse "origin/$branch")" PICK_SOURCE=origin
+  fi
+}
+
+pick "$FROM"
+FROM_COMMIT="$PICK_COMMIT" FROM_SOURCE="$PICK_SOURCE" FROM_UNPUSHED="$PICK_AHEAD" FROM_BEHIND="$PICK_BEHIND"
+if [[ "$FROM_UNPUSHED" != 0 ]]; then
+  log "! local $FROM has $FROM_UNPUSHED commit(s) not on origin/$FROM; they're promoted and $FROM is pushed first"
+elif [[ "$FROM_BEHIND" != 0 ]]; then
+  log "! local $FROM is $FROM_BEHIND commit(s) behind origin/$FROM; promoting origin/$FROM"
+fi
+pick "$TO"
+TO_COMMIT="$PICK_COMMIT" TO_SOURCE="$PICK_SOURCE" TO_UNPUSHED="$PICK_AHEAD"
+[[ "$TO_UNPUSHED" == 0 ]] || log "! local $TO has $TO_UNPUSHED commit(s) not on origin/$TO; they go out with the promotion"
+
+CHECKED_OUT="$(git branch --show-current 2>/dev/null || true)"
+UNCOMMITTED="$(git status --porcelain --untracked-files=no | wc -l | tr -d ' ')"
+if [[ "$UNCOMMITTED" != 0 ]]; then
+  log "! ${UNCOMMITTED} uncommitted change(s) on ${CHECKED_OUT:-a detached HEAD}; commit them to promote them"
 fi
 
-git log --no-merges --format='%H%x1f%s%x1f%an%x1f%aI' "origin/$TO..origin/$FROM" |
+git log --no-merges --format='%H%x1f%s%x1f%an%x1f%aI' "$TO_COMMIT..$FROM_COMMIT" |
   jq -R -s 'split("\n") | map(select(length > 0) | split("\u001f") | {sha: .[0], subject: .[1], author: .[2], date: .[3]})' \
   >"$TMP/commits.json"
 COUNT="$(jq length "$TMP/commits.json")"
-if [[ "$(git rev-list --count "origin/$TO..origin/$FROM")" == 0 ]]; then
-  ok "origin/$TO already has everything on origin/$FROM; nothing to promote"
+if [[ "$(git rev-list --count "$TO_COMMIT..$FROM_COMMIT")" == 0 ]]; then
+  ok "$TO already has everything on $FROM; nothing to promote"
   NEW_HEAD="$TO_COMMIT"
   STAGE=done
   exit 0
@@ -131,14 +181,14 @@ fi
 ok "$COUNT commit(s) on $FROM that $TO doesn't have"
 jq -r '.[] | "    \(.sha[0:7]) \(.subject)"' "$TMP/commits.json" | sed -n 1,30p >&2
 
-if git merge-base --is-ancestor "origin/$TO" "origin/$FROM"; then
+if git merge-base --is-ancestor "$TO_COMMIT" "$FROM_COMMIT"; then
   FF=true
   ok "$TO can fast-forward to $FROM (no merge commit)"
 else
-  log "! $TO has $(git rev-list --count "origin/$FROM..origin/$TO") commit(s) $FROM doesn't; a merge commit will be made"
+  log "! $TO has $(git rev-list --count "$FROM_COMMIT..$TO_COMMIT") commit(s) $FROM doesn't; a merge commit will be made"
 fi
 
-LAST_TAG="$(git tag -l 'v[0-9]*.[0-9]*.[0-9]*' --sort=-v:refname --merged "origin/$TO" | sed -n 1p)"
+LAST_TAG="$(git tag -l 'v[0-9]*.[0-9]*.[0-9]*' --sort=-v:refname --merged "$TO_COMMIT" | sed -n 1p)"
 if [[ -n "$LAST_TAG" ]]; then
   # What <to> will be: <from> itself on a fast-forward, else the merge, built
   # as an unreferenced commit (no branch moves). A conflicting merge can't be
@@ -146,8 +196,8 @@ if [[ -n "$LAST_TAG" ]]; then
   AFTER="$FROM_COMMIT"
   if [[ "$FF" != true ]]; then
     AFTER=""
-    if TREE="$(git merge-tree --write-tree "origin/$TO" "origin/$FROM" 2>/dev/null | sed -n 1p)" && [[ -n "$TREE" ]]; then
-      AFTER="$(git commit-tree "$TREE" -p "origin/$TO" -p "origin/$FROM" -m "Preview: merge $FROM into $TO")"
+    if TREE="$(git merge-tree --write-tree "$TO_COMMIT" "$FROM_COMMIT" 2>/dev/null | sed -n 1p)" && [[ -n "$TREE" ]]; then
+      AFTER="$(git commit-tree "$TREE" -p "$TO_COMMIT" -p "$FROM_COMMIT" -m "Preview: merge $FROM into $TO")"
     fi
   fi
   if [[ -n "$AFTER" ]]; then
@@ -175,6 +225,13 @@ if [[ "$YES" != 1 && "$DRY_RUN" != 1 ]]; then
 fi
 
 # ── Promote ──────────────────────────────────────────────────────────────────
+if [[ "$FROM_UNPUSHED" != 0 ]]; then
+  STAGE=push-$FROM
+  section "Push $FROM"
+  # An exact commit: a fast-forward of origin/$FROM, or rejected.
+  run git push --quiet origin "$FROM_COMMIT:refs/heads/$FROM"
+fi
+
 if [[ "$FF" == true ]]; then
   STAGE=push
   section "Fast-forward $TO"
@@ -187,8 +244,8 @@ else
   section "Merge $FROM into $TO"
   run mkdir -p "$ROOT/.worktrees"
   if [[ -d "$WT" ]]; then git worktree remove --force "$WT" >/dev/null 2>&1 || true; fi
-  run git worktree add --quiet --detach "$WT" "origin/$TO"
-  if ! run git -C "$WT" merge --quiet --no-ff --no-edit -m "Merge branch '$FROM' into $TO" "origin/$FROM"; then
+  run git worktree add --quiet --detach "$WT" "$TO_COMMIT"
+  if ! run git -C "$WT" merge --quiet --no-ff --no-edit -m "Merge branch '$FROM' into $TO" "$FROM_COMMIT"; then
     git -C "$WT" diff --name-only --diff-filter=U | jq -R -s 'split("\n") | map(select(length > 0))' >"$TMP/conflicts.json"
     git -C "$WT" merge --abort 2>/dev/null || true
     log "Conflicting files:"

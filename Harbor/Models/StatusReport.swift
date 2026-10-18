@@ -217,6 +217,18 @@ struct PromoteResult: Decodable, Sendable {
     /// Whether <to> after the promotion has native changes since lastRelease.
     var native: NativeCheck.Target?
     var conflicts: [String]
+    /// "local" or "origin": which copy of each branch was used. Missing from
+    /// an older promote.sh.
+    var fromSource: String?
+    /// Local <from> commits not on origin; pushed before the promotion.
+    var fromUnpushed: Int?
+    /// Origin <from> commits not in the local branch.
+    var fromBehind: Int?
+    /// Local <to> commits not on origin; they go out with the promotion.
+    var toUnpushed: Int?
+    /// Uncommitted changes to tracked files in the checkout.
+    var uncommitted: Int?
+    var checkedOut: String?
 
     struct Commit: Decodable, Sendable, Identifiable {
         var sha: String
