@@ -1,7 +1,7 @@
 # shellcheck shell=bash
 # Shared helpers for the Harbor scripts (status, release, ota, ota-context,
-# promote). Source it from the repo root; it defines settings, functions, $EAS
-# and $NATIVE_RE only. Bash 3.2-safe (macOS /bin/bash).
+# native-check, promote). Source it from the repo root; it defines settings,
+# functions and $EAS only. Bash 3.2-safe (macOS /bin/bash).
 
 # ── Settings ─────────────────────────────────────────────────────────────────
 # Per-repo settings: scripts/harbor.env, which Harbor writes from the project's
@@ -42,9 +42,6 @@ else
   EAS=(npx --yes eas-cli)
 fi
 
-# Paths whose change can make an OTA unsafe for an installed binary (a hint;
-# Expo's fingerprint is the real check).
-NATIVE_RE='^(package\.json|app\.config\.(ts|js)|app\.json|eas\.json|react-native\.config\.js|Podfile|.*\.podspec|.*expo-module\.config\.json|(plugins|patches)/.*|(.*/)?(ios|android)/.*)$'
 
 # copy_local_files <from-dir> <to-dir>: the $HARBOR_LOCAL_FILES that exist in
 # <from-dir> and not yet in <to-dir>.
@@ -121,4 +118,178 @@ fingerprint_at_commit() {
   git worktree remove --force "$wt" >/dev/null 2>&1 || true
   rmdir "$root/.worktrees" 2>/dev/null || true
   return "$status"
+}
+
+# Deprecated: older copies of ota-context.sh and promote.sh read this to guess
+# native files by name. Nothing in these scripts uses it any more; whether a
+# change is native comes from Expo's fingerprint (below).
+NATIVE_RE='^(package\.json|app\.config\.(ts|js)|app\.json|eas\.json|react-native\.config\.js|Podfile|.*\.podspec|.*expo-module\.config\.json|(plugins|patches)/.*|(.*/)?(ios|android)/.*)$'
+
+# ── Native changes (Expo fingerprint) ───────────────────────────────────────
+# Whether code can go out as an OTA is decided by Expo's native fingerprint,
+# never by guessing from file names: the fingerprint hashes exactly what goes
+# into the native build (resolved app config minus version numbers, files the
+# config uses, config plugins, every autolinked native module's package and
+# native code, the React Native version, package.json scripts, patches/, and
+# .gitignore). These helpers compare a checkout with the store build's tag.
+
+# harbor_install_deps <dir>: install <dir>'s dependencies with its lockfile,
+# skipped when the lockfile hasn't changed since the last install there.
+harbor_install_deps() {
+  local dir="$1" lock cmd sum stamp="$1/node_modules/.harbor-lockfile-sha"
+  if [[ -f "$dir/yarn.lock" ]]; then lock=yarn.lock; cmd=(yarn install --frozen-lockfile)
+  elif [[ -f "$dir/pnpm-lock.yaml" ]]; then lock=pnpm-lock.yaml; cmd=(pnpm install --frozen-lockfile)
+  else lock=package-lock.json; cmd=(npm ci --no-audit --no-fund); fi
+  sum="$(shasum "$dir/$lock" 2>/dev/null | cut -c1-40)"
+  if [[ -n "$sum" && -f "$stamp" && "$(cat "$stamp")" == "$sum" ]]; then
+    echo "dependencies up to date in ${dir##*/} ($lock unchanged)" >&2
+    return 0
+  fi
+  echo "+ (cd ${dir#"$ROOT"/} && ${cmd[*]})" >&2
+  (cd "$dir" && "${cmd[@]}") >&2 || return 1
+  mkdir -p "$dir/node_modules" && echo "$sum" >"$stamp"
+}
+
+# harbor_detached_worktree <dir> <ref> [cherry-pick…]: a detached checkout of
+# <ref> plus the cherry-picks, with dependencies and $HARBOR_LOCAL_FILES. No
+# branch is created and nothing is pushed. Fails (cleanly) on a conflict.
+harbor_detached_worktree() {
+  local wt="$1" ref="$2" sha
+  shift 2
+  mkdir -p "$ROOT/.worktrees"
+  if [[ -d "$wt" ]]; then
+    git -C "$wt" cherry-pick --abort >/dev/null 2>&1 || true
+    git -C "$wt" reset --quiet --hard && git -C "$wt" checkout --quiet --detach "$ref" || return 1
+  else
+    git worktree add --quiet --detach "$wt" "$ref" || return 1
+  fi
+  for sha in "$@"; do
+    if ! git -C "$wt" cherry-pick -x "$sha" >/dev/null 2>&1; then
+      git -C "$wt" cherry-pick --abort >/dev/null 2>&1 || true
+      echo "✗ cherry-pick of $sha onto $ref conflicts" >&2
+      return 1
+    fi
+  done
+  harbor_install_deps "$wt" || return 1
+  copy_local_files "$ROOT" "$wt"
+}
+
+# baseline_fingerprint <version> <out.json>: the full fingerprint of the
+# v<version> store build, computed at the tag commit in a clean checkout and
+# cached per commit in .worktrees/fingerprint-cache.
+baseline_fingerprint() {
+  local rt="$1" base cache bwt
+  base="$(git rev-parse -q --verify "v$rt^{commit}")" || { echo "no tag v$rt" >&2; return 1; }
+  cache="$ROOT/.worktrees/fingerprint-cache/$base.json"
+  if [[ ! -f "$cache" ]]; then
+    echo "Computing the v$rt build's fingerprint at ${base:0:7}…" >&2
+    bwt="$ROOT/.worktrees/fingerprint-$rt"
+    harbor_detached_worktree "$bwt" "$base" || return 1
+    mkdir -p "$(dirname "$cache")"
+    fingerprint_of "$bwt" "$cache" || { rm -f "$cache"; echo "couldn't compute the fingerprint at v$rt" >&2; return 1; }
+  fi
+  cp "$cache" "$2"
+}
+
+# native_compare <dir> <version> <outdir>: compares the checkout in <dir> with
+# the v<version> store build. Sets NC_VERDICT to same, gitignore-only (only
+# .gitignore differs; Expo hashes it to tell generated ios/ android/ from
+# committed ones, so it can't change the build), native, or error (with
+# NC_ERROR), plus NC_HASH and NC_BASE_HASH. Writes <outdir>/diff.json.
+native_compare() {
+  local dir="$1" rt="$2" out="$3" recorded
+  NC_VERDICT=error NC_ERROR="" NC_HASH="" NC_BASE_HASH=""
+  echo '[]' >"$out/diff.json"
+  fingerprint_of "$dir" "$out/current.json" || { NC_ERROR="couldn't compute the native fingerprint of ${dir#"$ROOT"/}"; return 1; }
+  NC_HASH="$(jq -r .hash "$out/current.json")"
+  recorded="$(tag_fingerprint "$rt")"
+  if [[ -n "$recorded" && "$recorded" == "$NC_HASH" ]]; then
+    NC_BASE_HASH="$recorded" NC_VERDICT=same
+    return 0
+  fi
+  baseline_fingerprint "$rt" "$out/base.json" || { NC_ERROR="couldn't compute the v$rt store build's fingerprint"; return 1; }
+  NC_BASE_HASH="$(jq -r .hash "$out/base.json")"
+  if [[ "$NC_BASE_HASH" == "$NC_HASH" ]]; then NC_VERDICT=same; return 0; fi
+  if ! (cd "$dir" && npx --no-install @expo/fingerprint fingerprint:diff "$out/base.json" "$out/current.json" 2>/dev/null) >"$out/diff.json" ||
+     ! jq -e 'type == "array" and length > 0' "$out/diff.json" >/dev/null 2>&1; then
+    # Hashes differ but no readable diff: treat as native (fail closed).
+    echo '[]' >"$out/diff.json"
+    NC_VERDICT=native
+    return 0
+  fi
+  if jq -e '[.[] | [.source, .addedSource, .removedSource, .beforeSource, .afterSource] | map(select(. != null))]
+      | all(length > 0 and all(.type == "file" and ((.filePath // "") | test("(^|/)\\.gitignore$"))))' \
+      "$out/diff.json" >/dev/null 2>&1; then
+    NC_VERDICT=gitignore-only
+  else
+    NC_VERDICT=native
+  fi
+}
+
+# dep_version <commit> <package>: the version <package> resolved to at
+# <commit> (package-lock.json), else the range package.json asked for.
+dep_version() {
+  local v
+  v="$(git show "$1:package-lock.json" 2>/dev/null | jq -r --arg p "node_modules/$2" '.packages[$p].version // empty' 2>/dev/null)"
+  [[ -n "$v" ]] || v="$(git show "$1:package.json" 2>/dev/null |
+    jq -r --arg p "$2" '.dependencies[$p] // .devDependencies[$p] // empty' 2>/dev/null)"
+  echo "${v:-none}"
+}
+
+# native_changes <diff.json> <since-commit> <commit>: the fingerprint diff as a
+# JSON array of {op, category, detail, path, reasons, commits[]}, where
+# commits are those in since..commit that changed that source. Packages are
+# matched in package.json and the lockfiles; the resolved app config by its
+# config files (a change can also come from a file or env var the config reads).
+native_changes() {
+  local diff="$1" since="$2" commit="$3" entry type path id reasons op category detail name pathspec cmts grep
+  local lockfiles=(package.json package-lock.json yarn.lock pnpm-lock.yaml)
+  jq -c '.[]? | {op, s: (.afterSource // .beforeSource // .addedSource // .removedSource // .source // {})}' "$diff" |
+  while IFS= read -r entry; do
+    op="$(jq -r '.op // "changed"' <<<"$entry")"
+    type="$(jq -r '.s.type // ""' <<<"$entry")"
+    path="$(jq -r '.s.filePath // ""' <<<"$entry")"
+    id="$(jq -r '.s.id // ""' <<<"$entry")"
+    reasons="$(jq -c '.s.reasons // [] | unique' <<<"$entry")"
+    grep="" pathspec=()
+    case "$type:$path:$id" in
+      package:*node_modules/react-native/package.json*)
+        category="React Native version"; name=react-native ;;
+      package:*)
+        name="$(sed -E 's|^(.*/)?node_modules/(.+)/package\.json$|\2|' <<<"$path")"
+        if jq -e 'any(test("Autolinking"))' <<<"$reasons" >/dev/null; then category="Native module"; else category="Config plugin package"; fi ;;
+      contents:*:expoConfig)
+        category="App config"; pathspec=(app.json app.config.ts app.config.js app.config.mjs app.config.cjs) ;;
+      contents:*:packageJson:scripts)
+        category="package.json scripts"; pathspec=(package.json) ;;
+      contents:*)
+        category="Native module list"; pathspec=("${lockfiles[@]}" react-native.config.js) ;;
+      *)
+        if jq -e 'index("bareGitIgnore")' <<<"$reasons" >/dev/null; then category=".gitignore (doesn't change the build)"
+        elif jq -e 'index("patchPackage")' <<<"$reasons" >/dev/null; then category="patch-package patches"
+        elif jq -e 'index("expoConfigExternalFile")' <<<"$reasons" >/dev/null; then category="File the app config uses"
+        elif jq -e 'index("expoConfigPlugins")' <<<"$reasons" >/dev/null; then category="Config plugin"
+        elif jq -e 'any(test("Autolinking"))' <<<"$reasons" >/dev/null; then category="Native module code"
+        elif jq -e 'any(test("^bare"))' <<<"$reasons" >/dev/null; then category="Native project (ios/ android/)"
+        else category="$(jq -r 'join(", ")' <<<"$reasons")"; fi
+        pathspec=("$path") ;;
+    esac
+    detail="${path:-$id}"
+    if [[ "$type" == package ]]; then
+      detail="$name $(dep_version "$since" "$name") → $(dep_version "$commit" "$name")"
+      grep="\"(node_modules/)?${name//./\\.}\""
+      pathspec=("${lockfiles[@]}")
+    fi
+    if [[ -n "$grep" ]]; then
+      cmts="$(git log --no-merges --format='%H%x1f%s' -E -G "$grep" "$since..$commit" -- "${pathspec[@]}" 2>/dev/null || true)"
+    elif [[ ${#pathspec[@]} -gt 0 && -n "${pathspec[0]}" ]]; then
+      cmts="$(git log --no-merges --format='%H%x1f%s' "$since..$commit" -- "${pathspec[@]}" 2>/dev/null || true)"
+    else
+      cmts=""
+    fi
+    jq -cn --arg op "$op" --arg category "$category" --arg detail "$detail" --arg path "$path" \
+      --argjson reasons "$reasons" --arg commits "$cmts" \
+      '{op: $op, category: $category, detail: $detail, path: (if $path == "" then null else $path end), reasons: $reasons,
+        commits: ($commits | split("\n") | map(select(length > 0) | split("\u001f") | {sha: .[0], subject: .[1]}))}'
+  done | jq -sc '.'
 }

@@ -8,10 +8,11 @@
 # Same arguments as ota.sh. For each target it finds the source (release/<v> or
 # tag v<v>, or origin/<branch> for --current/--force-runtime) and the "since"
 # point: the commit of the last OTA on that channel+runtime (EAS records it),
-# else the build tag v<runtime>. It then reports the commits and changed files in between, the
-# files that can affect native code, a diff (lockfiles and binaries left out,
-# truncated to --max-diff-kb, default 60), and a draft update message built
-# from the commit subjects.
+# else the build tag v<runtime>. It then reports the commits and changed files in
+# between, a diff (lockfiles and binaries left out, truncated to --max-diff-kb,
+# default 60), and a draft update message built from the commit subjects.
+# Whether any of it is native is native-check.sh's job (Expo's fingerprint);
+# nothing here guesses from file names.
 #
 # Read-only: no worktrees, no pushes, no EAS writes. Harbor uses it for the
 # "Draft" and "Ask Claude" buttons. Progress/errors go to stderr.
@@ -137,10 +138,9 @@ add_target() {  # target runtime source
     git show --numstat --format= "$sha" >>"$TMP/numstat.txt" 2>/dev/null || true
     git show --format='# cherry-pick %h %s' "$sha" -- . "${DIFF_EXCLUDES[@]}" >>"$TMP/diff.txt" 2>/dev/null || true
   done
-  jq -R -s --arg re "$NATIVE_RE" 'split("\n") | map(select(length > 0) | split("\t")
+  jq -R -s 'split("\n") | map(select(length > 0) | split("\t")
       | {path: .[2], additions: (.[0] | tonumber? // null), deletions: (.[1] | tonumber? // null)})
-    | group_by(.path) | map({path: .[0].path, additions: (map(.additions // 0) | add), deletions: (map(.deletions // 0) | add),
-                              native: (.[0].path | test($re))})' "$TMP/numstat.txt" >"$TMP/files.json"
+    | group_by(.path) | map({path: .[0].path, additions: (map(.additions // 0) | add), deletions: (map(.deletions // 0) | add)})' "$TMP/numstat.txt" >"$TMP/files.json"
 
   local bytes max truncated=false
   bytes="$(wc -c <"$TMP/diff.txt" | tr -d ' ')"
@@ -155,7 +155,7 @@ add_target() {  # target runtime source
     '{target: $target, runtimeVersion: $runtimeVersion, source: $source, sourceCommit: $sourceCommit,
       since: {kind: $kind, commit: (if $sinceCommit == "" then null else $sinceCommit end),
               label: (if $sinceLabel == "" then null else $sinceLabel end)},
-      commits: $commits[0], files: $files[0], nativeRiskFiles: ($files[0] | map(select(.native)) | map(.path)),
+      commits: $commits[0], files: $files[0],
       draftMessage: $draft, diff: $diff, diffTruncated: $diffTruncated, diffBytes: $diffBytes}')")
 }
 

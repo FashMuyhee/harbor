@@ -98,6 +98,7 @@ them too:
 | `scripts/release.sh` | Bump, tag, local build (`--dry-run`, `--yes`, `--no-submit`) |
 | `scripts/ota.sh` | Publish an OTA (`--current` or `--targets`, `--cherry-pick`) |
 | `scripts/ota-context.sh` | Commits and diff since the last OTA, for drafts and Ask Claude |
+| `scripts/native-check.sh` | Exactly whether code needs a store build or can be an OTA (Expo fingerprint), and which commits made it native |
 | `scripts/promote.sh` | Promote the dev branch to the base branch |
 
 You don't copy them. When you add an app that uses EAS Update (`expo-updates`),
@@ -112,7 +113,7 @@ Harbor.
 Harbor can't safely edit `app.config.ts` or `eas.json` for you; the Add App
 sheet lists what still needs changing.
 [docs/repo-scripts.md](docs/repo-scripts.md) has the details. Each script prints
-a final `RESULT_JSON:{...}` line (`status.sh` and `ota-context.sh` print plain
+a final `RESULT_JSON:{...}` line (`status.sh`, `ota-context.sh` and `native-check.sh` print plain
 JSON) and exits 0 only on success.
 
 ## Install

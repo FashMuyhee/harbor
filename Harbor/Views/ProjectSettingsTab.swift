@@ -408,7 +408,7 @@ struct ProjectScriptsSection: View {
                 HStack {
                     Spacer()
                     Button("Replace Scripts…", systemImage: "arrow.triangle.2.circlepath") { confirmReplace = true }
-                        .help("Overwrite the six scripts with the version bundled in this Harbor")
+                        .help("Overwrite the release scripts with the version bundled in this Harbor")
                     Button("Add Missing", systemImage: "plus") { install(replace: false) }.disabled(plan.missing.isEmpty)
                         .buttonStyle(.borderedProminent)
                         .help(plan.missing.isEmpty ? "Nothing is missing" : "Write the missing files, configured from this repo")
@@ -419,14 +419,14 @@ struct ProjectScriptsSection: View {
         } header: {
             FormHeader(title: "Release scripts", systemImage: "doc.badge.gearshape", subtitle: "The scripts Harbor runs in the repo")
         } footer: {
-            Text("Harbor runs scripts/status.sh, release.sh, ota.sh, ota-context.sh and promote.sh in the repo. Per-repo settings live in scripts/harbor.env. Nothing is committed.")
+            Text("Harbor runs scripts/status.sh, release.sh, ota.sh, ota-context.sh, native-check.sh and promote.sh in the repo. Adding a missing script also updates scripts/lib/harbor-common.sh. Per-repo settings live in scripts/harbor.env. Nothing is committed.")
         }
         .task(id: repoPath) { await reload() }
         .alert("Replace the scripts in this repo?", isPresented: $confirmReplace) {
             Button("Replace", role: .destructive) { install(replace: true) }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("The six scripts under scripts/ are overwritten with Harbor's version; local edits to them are lost unless committed. scripts/harbor.env and app.version.json are kept.")
+            Text("The release scripts under scripts/ are overwritten with Harbor's version; local edits to them are lost unless committed. scripts/harbor.env and app.version.json are kept.")
         }
     }
 

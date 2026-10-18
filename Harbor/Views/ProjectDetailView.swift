@@ -84,6 +84,7 @@ struct ProjectHeader: View {
                 }
                 Spacer()
                 HStack(spacing: 8) {
+                    BranchMenu(project: project)
                     if project.hasScript("promote.sh") {
                         Button { promoting = true } label: {
                             Label("Promote dev → main", systemImage: "arrow.triangle.merge")

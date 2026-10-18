@@ -42,7 +42,17 @@ struct OTATab: View {
     /// Main publishes origin/main to its own runtime; a hotfix (or force runtime)
     /// publishes to the selected released versions.
     private var useCurrent: Bool { source == .main && !forceRuntime }
-    private var canCherryPick: Bool { source == .hotfix && !forceRuntime }
+    private var canCherryPick: Bool { source == .hotfix && !forceRuntime && !shipAllOfMain }
+
+    /// The picked hotfix versions, as the key of main's native check against them.
+    private var mainCheckKey: String { source == .hotfix && !forceRuntime ? targets.sorted().joined(separator: ",") : "" }
+    private var mainCheck: NativeCheck? {
+        !mainCheckKey.isEmpty && draft.mainNativeKey == mainCheckKey ? draft.mainNativeCheck : nil
+    }
+    /// Main has the same native code as every picked version's store build.
+    private var mainCanShip: Bool { mainCheck.map { !$0.targets.isEmpty && $0.targets.allSatisfy(\.canShipOTA) } ?? false }
+    /// Hotfix with all of main: verified, unlike the Force runtime escape hatch.
+    private var shipAllOfMain: Bool { source == .hotfix && !forceRuntime && draft.shipAllOfMain && mainCanShip }
 
     /// Picked commits oldest first (the order they apply in), then typed ones.
     private var cherryPickSHAs: [String] {
@@ -57,7 +67,9 @@ struct OTATab: View {
         var a: [String] = useCurrent ? ["--current"] : ["--targets", targets.sorted().joined(separator: ",")]
         a += ["--channel", channel]
         if !cherryPickSHAs.isEmpty { a += ["--cherry-pick", cherryPickSHAs.joined(separator: ",")] }
-        if forceRuntime { a.append("--force-runtime") }
+        // All of main to older versions is ota.sh's --force-runtime; its
+        // fingerprint gate checks main against each version before publishing.
+        if forceRuntime || shipAllOfMain { a.append("--force-runtime") }
         return a
     }
 
@@ -78,7 +90,10 @@ struct OTATab: View {
     /// ota.sh asks for the version to be typed even with --yes; without a TTY it
     /// reads it from this variable instead.
     private var extraEnv: [String: String] {
-        forceRuntime ? ["OTA_FORCE_RUNTIME_CONFIRM": forceConfirmation.trimmingCharacters(in: .whitespaces)] : [:]
+        if forceRuntime { return ["OTA_FORCE_RUNTIME_CONFIRM": forceConfirmation.trimmingCharacters(in: .whitespaces)] }
+        // Verified by the native check, so Harbor confirms the versions itself.
+        if shipAllOfMain { return ["OTA_FORCE_RUNTIME_CONFIRM": targets.sorted().joined(separator: ",")] }
+        return [:]
     }
 
     private var hasTargets: Bool { useCurrent || !targets.isEmpty }
@@ -111,7 +126,8 @@ struct OTATab: View {
             (previewState, previewDetail) = (configured ? .current : .upcoming, "A dry run checks everything first")
         }
         let publishing = model.jobs.hasActiveJob(for: project.id, kinds: [.ota])
-        let source = useCurrent ? "main" : targets.isEmpty ? "pick a release" : "hotfix " + targets.sorted().joined(separator: ", ")
+        let source = useCurrent ? "main" : targets.isEmpty ? "pick a release"
+            : (shipAllOfMain ? "all of main to " : "hotfix ") + targets.sorted().joined(separator: ", ")
         return [
             FlowStep(title: "Choose", detail: configured ? "\(source) → \(channel)" : !hasTargets ? "Pick a source" : "Write a message",
                      systemImage: "slider.horizontal.3", state: configured ? .done : .current),
@@ -157,6 +173,7 @@ struct OTATab: View {
             }
 
             sourceSection
+            nativeSection
 
             changesSection
 
@@ -257,6 +274,9 @@ struct OTATab: View {
                     if let rt = job.otaResult?.blockedCurrentRuntime {
                         blockedHint(runtime: rt)
                     }
+                    if let changes = job.otaResult?.updates.first(where: { $0.fingerprint == "mismatch" })?.nativeChanges, !changes.isEmpty {
+                        NativeChangesList(changes: changes, limit: 8)
+                    }
                     LogView(job: job).frame(minHeight: 240)
                 } header: {
                     HStack {
@@ -274,9 +294,10 @@ struct OTATab: View {
         .confirmationDialog("Publish OTA to \(channel)?", isPresented: $confirming, titleVisibility: .visible) {
             Button("Publish", role: forceRuntime || skipFingerprint ? .destructive : nil) { run() }
         } message: {
-            Text("\(useCurrent ? "Main" : "Hotfix " + targets.sorted().joined(separator: ", ")) · \(platform)\(cherryPickSHAs.isEmpty ? "" : " · \(cherryPickSHAs.count) cherry-pick(s)") · \(Int(rollout))%\(critical ? " · CRITICAL" : "")\(forceRuntime ? " · FORCE RUNTIME" : "")\(skipFingerprint ? " · NO NATIVE CHECK" : "")")
+            Text("\(useCurrent ? "Main" : (shipAllOfMain ? "All of main to " : "Hotfix ") + targets.sorted().joined(separator: ", ")) · \(platform)\(cherryPickSHAs.isEmpty ? "" : " · \(cherryPickSHAs.count) cherry-pick(s)") · \(Int(rollout))%\(critical ? " · CRITICAL" : "")\(forceRuntime ? " · FORCE RUNTIME" : "")\(skipFingerprint ? " · NO NATIVE CHECK" : "")")
         }
         .task(id: candidatesKey) { await loadCandidates() }
+        .task(id: mainCheckKey) { startMainCheck() }
     }
 
     // MARK: - Source
@@ -302,6 +323,7 @@ struct OTATab: View {
                         get: { targets.contains(v) },
                         set: { if $0 { targets.insert(v) } else { targets.remove(v) } }))
                 }
+                mainCheckView
                 if canCherryPick { commitPicker }
             }
         } header: {
@@ -318,6 +340,11 @@ struct OTATab: View {
                 if let candidatesBase {
                     Text("on main since \(candidatesBase)").font(.geist(.caption)).foregroundStyle(.secondary)
                 }
+            }
+            if !candidates.isEmpty, let base = candidatesBase, let native = nativeCommitsForPicker, !native.isEmpty {
+                Label("\(native.count) commit(s) marked native change native code since \(base) (Expo fingerprint): picking one makes the hotfix need a store build.",
+                      systemImage: "cpu")
+                    .font(.geist(.caption)).foregroundStyle(Tone.warning.color)
             }
             if let candidatesError {
                 FieldError(candidatesError)
@@ -340,9 +367,9 @@ struct OTATab: View {
                             HStack(spacing: 6) {
                                 Text(c.sha.prefix(7)).font(.code(.caption)).foregroundStyle(.secondary)
                                 Text(c.subject).font(.geist(.callout)).lineLimit(1)
-                                if c.native {
+                                if nativeCommitsForPicker?.contains(c.sha) == true {
                                     Chip(text: "native", systemImage: "cpu", tone: .warning)
-                                        .help("Touches files that can affect native code; the fingerprint check will likely block it")
+                                        .help("Changes a native fingerprint source since \(candidatesBase ?? "the release"): a hotfix with it needs a store build")
                                 }
                             }
                         }
@@ -355,6 +382,164 @@ struct OTATab: View {
             TextField("Other commits", text: $draft.cherryPicks, prompt: Text("Optional SHAs from other branches, comma separated"))
             Text("The first hotfix for a version creates release/<version> from its tag and pushes it; later ones reuse it.")
                 .font(.geist(.caption)).foregroundStyle(.secondary)
+        }
+    }
+
+    // MARK: - Native check
+
+    private var nativeCheckIsCurrent: Bool { draft.nativeCheck != nil && draft.nativeCheckArgs == sourceArgs }
+
+    /// Commits on main that changed a native source since the hotfix base, from
+    /// a native check of main against that release (nil until it has run).
+    private var nativeCommitsForPicker: Set<String>? {
+        guard let target = mainCheck?.targets.first(where: { $0.tag == candidatesBase }), target.verdict != "error" else { return nil }
+        return Set(target.changes.filter { !$0.isGitignore }.flatMap { $0.commits.map(\.sha) })
+    }
+
+    /// Main against each picked version, and the All of main / Picked fixes choice.
+    @ViewBuilder
+    private var mainCheckView: some View {
+        if !mainCheckKey.isEmpty, project.hasScript("native-check.sh") {
+            VStack(alignment: .leading, spacing: 8) {
+                if let activity = draft.mainCheckActivity {
+                    HStack(spacing: 6) {
+                        ProgressView().controlSize(.small)
+                        Text(activity).font(.geist(.caption)).foregroundStyle(.secondary)
+                    }
+                } else if let error = draft.mainCheckError {
+                    HStack {
+                        Label(error, systemImage: "exclamationmark.triangle.fill").font(.geist(.caption)).foregroundStyle(Tone.danger.color)
+                        Spacer()
+                        Button("Retry") { startMainCheck(force: true) }.controlSize(.small)
+                    }
+                } else if let check = mainCheck {
+                    ForEach(check.targets) { t in
+                        switch t.verdict {
+                        case "same", "gitignore-only":
+                            Label("Main has the same native code as the \(t.tag) store build\(t.verdict == "gitignore-only" ? " (only .gitignore differs)" : "").",
+                                  systemImage: "checkmark.seal.fill")
+                                .font(.geist(.callout)).foregroundStyle(Tone.success.color)
+                        case "native":
+                            DisclosureGroup {
+                                NativeChangesList(changes: t.changes, limit: 6).padding(.top, 4)
+                            } label: {
+                                Label("Main has native changes since \(t.tag): only picked fixes can go to \(t.runtimeVersion) users.", systemImage: "cpu")
+                                    .font(.geist(.callout)).foregroundStyle(Tone.warning.color)
+                            }
+                        default:
+                            Label(t.error ?? "Couldn't check main against \(t.tag).", systemImage: "exclamationmark.triangle.fill")
+                                .font(.geist(.caption)).foregroundStyle(Tone.danger.color)
+                        }
+                    }
+                    Picker("Ship", selection: $draft.shipAllOfMain) {
+                        Text("Picked fixes").tag(false)
+                        Text("All of main").tag(true)
+                    }
+                    .pickerStyle(.segmented)
+                    .disabled(!mainCanShip)
+                    .help(mainCanShip ? "Send everything on main, or only the fixes you pick" : "Main has native changes for at least one of these versions")
+                    Text(shipAllOfMain
+                         ? "Publishes origin/main as it is to \(targets.sorted().joined(separator: ", ")) users. ota.sh repeats the fingerprint check before publishing."
+                         : mainCanShip ? "Or send only the fixes you pick below." : "Pick the fixes below; native ones are marked.")
+                        .font(.geist(.caption)).foregroundStyle(.secondary)
+                }
+            }
+        }
+    }
+
+    /// Checks main against the picked versions once per set of versions; the
+    /// task lives in the draft, so it keeps going if you leave the tab.
+    private func startMainCheck(force: Bool = false) {
+        let key = mainCheckKey, draft = self.draft, repoPath = project.repoPath
+        guard !key.isEmpty, project.hasScript("native-check.sh") else { return }
+        if !force && draft.mainNativeKey == key && (draft.mainNativeCheck != nil || draft.mainCheckTask != nil) { return }
+        draft.mainCheckTask?.cancel()
+        draft.mainNativeKey = key
+        draft.mainNativeCheck = nil
+        draft.mainCheckError = nil
+        draft.mainCheckActivity = "Checking main against v\(key.replacingOccurrences(of: ",", with: ", v")) (Expo fingerprint)…"
+        draft.mainCheckTask = Task {
+            do {
+                let check = try await NativeCheck.load(repoPath: repoPath, args: ["--targets", key, "--force-runtime"])
+                guard draft.mainNativeKey == key else { return }
+                draft.mainNativeCheck = check
+                if !(check.targets.allSatisfy(\.canShipOTA)) { draft.shipAllOfMain = false }
+            } catch is CancellationError {
+            } catch {
+                if !Task.isCancelled && draft.mainNativeKey == key { draft.mainCheckError = error.localizedDescription }
+            }
+            if draft.mainNativeKey == key {
+                draft.mainCheckActivity = nil
+                draft.mainCheckTask = nil
+            }
+        }
+    }
+
+    private var nativeSection: some View {
+        Section {
+            if !project.hasScript("native-check.sh") {
+                Notice(.info, "native-check.sh isn't in this repo yet",
+                       message: "Add it under Settings → Release scripts (Add Missing). Previews still run the fingerprint check before publishing.")
+            } else {
+                HStack(spacing: 8) {
+                    Button("Check Native Changes", systemImage: "cpu") { checkNative() }
+                        .disabled(!hasTargets || draft.nativeActivity != nil)
+                        .help("Compare exactly what would ship with the store build, using Expo's native fingerprint")
+                    Spacer()
+                    if let activity = draft.nativeActivity {
+                        ProgressView().controlSize(.small)
+                        Text(activity).font(.geist(.caption)).foregroundStyle(.secondary)
+                        Button("Cancel") { draft.nativeTask?.cancel() }.controlSize(.small)
+                    }
+                }
+                if let error = draft.nativeError {
+                    Notice(.danger, "The native check didn't finish", message: error)
+                }
+                if let check = draft.nativeCheck {
+                    if !nativeCheckIsCurrent {
+                        Label("Options changed since this check", systemImage: "arrow.triangle.2.circlepath")
+                            .font(.geist(.caption, .medium)).foregroundStyle(Tone.warning.color)
+                    }
+                    ForEach(check.targets) { t in
+                        VStack(alignment: .leading, spacing: 10) {
+                            if check.targets.count > 1 {
+                                Text(t.target == "current" ? "Main" : "v\(t.runtimeVersion)").font(.geist(.callout, .semibold))
+                            }
+                            NativeVerdictRow(target: t).font(.geist(.callout, .medium))
+                            NativeChangesList(changes: t.changes)
+                        }
+                    }
+                }
+            }
+        } header: {
+            FormHeader(title: "Native check", systemImage: "cpu", subtitle: "Store build needed, or can it be an OTA?", tone: .warning)
+        } footer: {
+            Text("Decided by Expo's native fingerprint, not by file names. Native: the app config (minus version numbers), files it uses (icons, splash, Firebase config), config plugins, native modules and their versions, React Native's version, package.json scripts and patches/. JS, assets and version bumps aren't.")
+        }
+    }
+
+    private func runNative(_ args: [String], _ apply: @escaping @MainActor (NativeCheck) -> Void) {
+        let draft = self.draft, repoPath = project.repoPath
+        draft.nativeTask?.cancel()
+        draft.nativeError = nil
+        draft.nativeActivity = "Comparing with the store build (Expo fingerprint)…"
+        draft.nativeTask = Task {
+            do {
+                apply(try await NativeCheck.load(repoPath: repoPath, args: args))
+            } catch is CancellationError {
+            } catch {
+                if !Task.isCancelled { draft.nativeError = error.localizedDescription }
+            }
+            draft.nativeActivity = nil
+            draft.nativeTask = nil
+        }
+    }
+
+    private func checkNative() {
+        let args = sourceArgs, draft = self.draft
+        runNative(args) { check in
+            draft.nativeCheck = check
+            draft.nativeCheckArgs = args
         }
     }
 
@@ -468,7 +653,7 @@ struct OTATab: View {
             let context = try await loadContext()
             aiActivity = "Claude is reviewing \(context.targets.reduce(0) { $0 + $1.commits.count }) commits…"
             let options = "platform \(platform), rollout \(Int(rollout))%, critical \(critical ? "on" : "off"), force-runtime \(forceRuntime ? "on" : "off")"
-            review = try await ClaudeCLI.review(project: project.ref, context: context, options: options,
+            review = try await ClaudeCLI.review(project: project.ref, context: context, native: nativeCheckIsCurrent ? draft.nativeCheck : nil, options: options,
                                                 model: claudeModel.isEmpty ? nil : claudeModel)
         }
     }
@@ -526,6 +711,10 @@ struct OTATab: View {
         skipFingerprint = false
         showEscapeHatches = false
         draft.publishJobID = nil
+        draft.nativeTask?.cancel()
+        draft.nativeCheck = nil
+        draft.nativeCheckArgs = []
+        draft.nativeError = nil
     }
 
     private func apply(_ review: ClaudeReview) {
@@ -564,21 +753,6 @@ private struct ChangesSummary: View {
                 Text("\(target.commits.count) commits · \(target.files.count) files").font(.geist(.caption)).foregroundStyle(.secondary)
             }
             Text(target.sinceDescription).font(.geist(.caption)).foregroundStyle(.secondary)
-            if !target.nativeRiskFiles.isEmpty {
-                VStack(alignment: .leading, spacing: 3) {
-                    Label("Touches files that can affect native code", systemImage: "cpu")
-                        .font(.geist(.caption, .semibold)).foregroundStyle(Tone.warning.color)
-                    ForEach(target.nativeRiskFiles.prefix(8), id: \.self) {
-                        Text($0).font(.code(.caption)).foregroundStyle(.secondary)
-                    }
-                    if target.nativeRiskFiles.count > 8 {
-                        Text("+\(target.nativeRiskFiles.count - 8) more").font(.geist(.caption)).foregroundStyle(.secondary)
-                    }
-                }
-                .padding(8)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(.orange.opacity(0.08), in: .rect(cornerRadius: 8))
-            }
             DisclosureGroup("Commits") {
                 VStack(alignment: .leading, spacing: 3) {
                     ForEach(target.commits.prefix(40)) { c in
@@ -662,26 +836,19 @@ struct ClaudeReviewView: View {
 struct CandidateCommit: Identifiable, Sendable {
     var sha: String
     var subject: String
-    var native: Bool
     var id: String { sha }
 
-    /// Same idea as NATIVE_RE in scripts/lib/harbor-common.sh: a hint only.
-    nonisolated(unsafe) private static let nativePath = /^(package\.json|app\.config\.(ts|js)|app\.json|eas\.json|version\.config\.js|react-native\.config\.js|Podfile|.*\.podspec|.*expo-module\.config\.json|(plugins|patches)\/.*|(.*\/)?(ios|android)\/.*)$/
-
     static func load(repoPath: String, since base: String, branch: String) async throws -> [CandidateCommit] {
-        let command = "git fetch --quiet --tags origin 2>/dev/null; git log --no-merges --name-only --format=%x1e%H%x1f%s "
+        let command = "git fetch --quiet --tags origin 2>/dev/null; git log --no-merges --format=%H%x1f%s "
             + Shell.quote("\(base)..\(branch)") + " --"
         let out = try await ScriptProcess.capture(command: command, directory: repoPath, environment: JobEnvironment.base())
         guard out.termination.succeeded else {
             throw HarborError("Couldn't list commits since \(base): \(out.stderr.suffix(200))")
         }
-        return out.stdout.split(separator: "\u{1e}").compactMap { record in
-            let lines = record.split(separator: "\n", omittingEmptySubsequences: true)
-            guard let head = lines.first else { return nil }
-            let parts = head.split(separator: "\u{1f}", maxSplits: 1)
+        return out.stdout.split(separator: "\n").compactMap { line in
+            let parts = line.split(separator: "\u{1f}", maxSplits: 1)
             guard parts.count == 2 else { return nil }
-            let native = lines.dropFirst().contains { (try? nativePath.wholeMatch(in: String($0))) != nil }
-            return CandidateCommit(sha: String(parts[0]), subject: String(parts[1]), native: native)
+            return CandidateCommit(sha: String(parts[0]), subject: String(parts[1]))
         }
     }
 }

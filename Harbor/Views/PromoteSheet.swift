@@ -102,22 +102,21 @@ struct PromoteSheet: View {
 
     @ViewBuilder
     private func nativeNote(_ result: PromoteResult) -> some View {
-        let release = result.lastRelease ?? "the last release"
-        if !result.nativeSinceRelease.isEmpty || (result.lastRelease == nil && !result.nativeFiles.isEmpty) {
-            let files = result.nativeSinceRelease.isEmpty ? result.nativeFiles : result.nativeSinceRelease
-            VStack(alignment: .leading, spacing: 4) {
-                Label("Native changes since \(release)", systemImage: "cpu").font(.geist(.callout, .semibold)).foregroundStyle(Tone.warning.color)
-                Text("After this, OTAs from \(to) are blocked until the next store release. Fixes for live users go out as hotfixes (OTA → Hotfix a release).")
-                    .font(.geist(.caption)).foregroundStyle(.secondary)
-                Text(files.prefix(6).joined(separator: ", ") + (files.count > 6 ? " +\(files.count - 6) more" : ""))
-                    .font(.code(.caption)).foregroundStyle(.secondary)
+        if let native = result.native {
+            VStack(alignment: .leading, spacing: 8) {
+                NativeVerdictRow(target: native).font(.geist(.callout, .medium))
+                if native.isNative {
+                    Text("After this, OTAs from \(to) are blocked until the next store release. Fixes for live users go out as hotfixes (OTA → Hotfix a release).")
+                        .font(.geist(.caption)).foregroundStyle(.secondary)
+                }
+                NativeChangesList(changes: native.changes, limit: 6)
             }
             .padding(10)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(Tone.warning.color.opacity(0.08), in: .rect(cornerRadius: Radius.medium))
-        } else if result.lastRelease != nil {
-            Label("No native changes since \(release): \(to) can still go out as an OTA.", systemImage: "checkmark.seal.fill")
-                .font(.geist(.callout)).foregroundStyle(Tone.success.color)
+            .background((native.isNative ? Tone.warning : Tone.success).color.opacity(0.08), in: .rect(cornerRadius: Radius.medium))
+        } else if result.lastRelease == nil {
+            Label("No release tag yet, so there's no store build to compare with.", systemImage: "info.circle")
+                .font(.geist(.caption)).foregroundStyle(.secondary)
         }
     }
 

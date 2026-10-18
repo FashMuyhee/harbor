@@ -21,10 +21,11 @@
 #   --rollout       percentage of users (default 100)
 #   --cherry-pick   commits to apply onto each target first. Creates release/<v>
 #                   from the tag the first time; the branch is pushed
-#   --force-runtime publish origin/<branch> JS to the --targets runtimes instead.
-#                   Only safe for pure-JS changes those binaries can run. Needs the
-#                   targets typed to confirm, even with --yes; without a terminal,
-#                   pass them in $OTA_FORCE_RUNTIME_CONFIRM
+#   --force-runtime publish origin/<branch> as it is to the --targets runtimes
+#                   instead ("all of main" in Harbor). The fingerprint check still
+#                   blocks it unless main has the same native code as each store
+#                   build. Needs the targets typed to confirm, even with --yes;
+#                   without a terminal, pass them in $OTA_FORCE_RUNTIME_CONFIRM
 #   --skip-fingerprint
 #                   don't compare Expo's native fingerprint with the build's
 #                   (tag v<runtime>). Without it, a native-incompatible update is
@@ -42,7 +43,8 @@
 # parses. Logs go to stderr; the last stdout line is always `RESULT_JSON:{...}`.
 # Each update's `fingerprint` there is match, gitignore-only (the only change
 # since the store build is .gitignore, which Expo hashes but can't affect the
-# native build), mismatch (blocked), skipped or unchecked.
+# native build), mismatch (blocked), error, skipped or unchecked, and
+# `nativeChanges` lists what differs from the store build (as native-check.sh).
 # EAS CLI and settings: see lib/harbor-common.sh.
 set -euo pipefail
 
@@ -133,7 +135,7 @@ START=$SECONDS
 PROBLEMS=()
 TMP="$(mktemp -d)"
 # One row per update to publish (parallel arrays: bash 3.2 has no hashes).
-R_TARGET=() R_RUNTIME=() R_LABEL=() R_REF=() R_COMMIT=() R_PUSHED=() R_STATUS=() R_GROUPS=() R_WT=() R_FP=() R_FROMTAG=()
+R_TARGET=() R_RUNTIME=() R_LABEL=() R_REF=() R_COMMIT=() R_PUSHED=() R_STATUS=() R_GROUPS=() R_WT=() R_FP=() R_FROMTAG=() R_NATIVE=()
 
 emit_result() {
   local code=$?
@@ -147,10 +149,10 @@ emit_result() {
       jq -cn --arg target "${R_TARGET[$i]}" --arg runtimeVersion "${R_RUNTIME[$i]}" \
         --arg label "${R_LABEL[$i]}" --arg source "${R_REF[$i]}" --arg commit "${R_COMMIT[$i]}" \
         --argjson pushed "${R_PUSHED[$i]}" --arg status "${R_STATUS[$i]}" --argjson groups "${R_GROUPS[$i]}" \
-        --arg fingerprint "${R_FP[$i]}" \
+        --arg fingerprint "${R_FP[$i]}" --argjson nativeChanges "${R_NATIVE[$i]:-[]}" \
         '{target: $target, runtimeVersion: $runtimeVersion, label: (if $label == "" then null else $label end),
           source: $source, commit: (if $commit == "" then null else $commit end),
-          pushed: $pushed, status: $status, groups: $groups, fingerprint: $fingerprint}'
+          pushed: $pushed, status: $status, groups: $groups, fingerprint: $fingerprint, nativeChanges: $nativeChanges}'
     done | jq -sc .)"
   fi
   if [[ ${#PROBLEMS[@]} -gt 0 ]]; then problems="$(printf '%s\n' "${PROBLEMS[@]}" | jq -R . | jq -sc .)"; fi
@@ -224,7 +226,7 @@ done
 add_row() {  # target runtime ref worktree [from-tag]
   R_TARGET+=("$1"); R_RUNTIME+=("$2"); R_REF+=("$3"); R_WT+=("$4"); R_FROMTAG+=("${5:-0}")
   R_LABEL+=(""); R_COMMIT+=("$(git rev-parse -q --verify "$3^{commit}" 2>/dev/null || true)")
-  R_PUSHED+=(false); R_STATUS+=(planned); R_GROUPS+=('[]'); R_FP+=(unchecked)
+  R_PUSHED+=(false); R_STATUS+=(planned); R_GROUPS+=('[]'); R_FP+=(unchecked); R_NATIVE+=('[]')
 }
 
 if [[ "$CURRENT" == 1 || "$FORCE" == 1 ]]; then
@@ -299,8 +301,12 @@ fi
 if [[ "$FORCE" == 1 ]]; then
   log ""
   log "!!! FORCE RUNTIME: publishing $(git rev-parse --short "origin/$BASE" 2>/dev/null) ($BASE) JS to runtime(s) ${TARGETS_ARG}."
-  log "!!! Only safe for pure-JS changes those binaries can run. A native mismatch crashes"
-  log "!!! every user on that version until the next update or store release."
+  if [[ "$SKIP_FP" == 1 ]]; then
+    log "!!! With --skip-fingerprint nothing checks that those binaries can run it. A native"
+    log "!!! mismatch crashes every user on that version until the next update or store release."
+  else
+    log "The native fingerprint check below makes sure each of those store builds can run it."
+  fi
   if [[ -n "${OTA_FORCE_RUNTIME_CONFIRM:-}" ]]; then
     if [[ "$OTA_FORCE_RUNTIME_CONFIRM" == "$TARGETS_ARG" ]]; then ok "force-runtime confirmed"
     else problem "OTA_FORCE_RUNTIME_CONFIRM ($OTA_FORCE_RUNTIME_CONFIRM) doesn't match --targets ($TARGETS_ARG)"; fi
@@ -377,77 +383,42 @@ prepare_worktree() {
 
 # install_deps <dir>: reinstall only when the lockfile changed since last time.
 install_deps() {
-  local wt="$1" lock cmd sum stamp="$1/node_modules/.harbor-lockfile-sha"
-  if [[ -f "$ROOT/yarn.lock" ]]; then lock=yarn.lock; cmd=(yarn install --frozen-lockfile)
-  elif [[ -f "$ROOT/pnpm-lock.yaml" ]]; then lock=pnpm-lock.yaml; cmd=(pnpm install --frozen-lockfile)
-  else lock=package-lock.json; cmd=(npm ci --no-audit --no-fund); fi
-  if [[ "$DRY_RUN" != 1 ]]; then
-    sum="$(shasum "$wt/$lock" | cut -c1-40)"
-    if [[ -f "$stamp" && "$(cat "$stamp")" == "$sum" ]]; then log "dependencies up to date ($lock unchanged)"; return 0; fi
+  if [[ "$DRY_RUN" == 1 ]]; then
+    log "+ (cd ${1#"$ROOT"/} && install dependencies from the lockfile)"
+  else
+    harbor_install_deps "$1"
   fi
-  run_in "$wt" "${cmd[@]}" >&2
-  [[ "$DRY_RUN" == 1 ]] || { mkdir -p "$wt/node_modules" && echo "$sum" >"$stamp"; }
 }
 
-# check_fingerprint <index>: the worktree's native fingerprint must equal the
-# store build's (tag v<runtime>). The hash recorded on the tag is the fast path;
-# otherwise, or if it differs, the baseline is recomputed at the tag commit
-# (cached per commit) so a drifted node_modules at release time can't block.
+# check_fingerprint <index>: the worktree's native fingerprint must match the
+# store build's (tag v<runtime>); see native_compare in lib/harbor-common.sh.
+# Records the verdict in R_FP and the labelled changes in R_NATIVE.
 check_fingerprint() {
-  local i="$1" rt="${R_RUNTIME[$1]}" wt="${R_WT[$1]}" current recorded base_commit cache bwt f
-  fingerprint_of "$wt" "$TMP/fp-current.json" || { log "Couldn't compute the native fingerprint in $wt."; return 1; }
-  current="$(jq -r .hash "$TMP/fp-current.json")"
-  recorded="$(tag_fingerprint "$rt")"
-  if [[ -n "$recorded" && "$recorded" == "$current" ]]; then
-    ok "native fingerprint matches v$rt (${current:0:12})"
-    R_FP[$i]=match
-    return 0
+  local i="$1" rt="${R_RUNTIME[$1]}" wt="${R_WT[$1]}" out="$TMP/native-$1"
+  mkdir -p "$out"
+  if ! native_compare "$wt" "$rt" "$out"; then
+    R_FP[$i]=error
+    log "✗ $NC_ERROR"
+    return 1
   fi
-  base_commit="$(git rev-parse "v$rt^{commit}")"
-  cache="$ROOT/.worktrees/fingerprint-cache/$base_commit.json"
-  if [[ ! -f "$cache" ]]; then
-    log "Computing the v$rt build's fingerprint at ${base_commit:0:7}…"
-    bwt="$ROOT/.worktrees/fingerprint-$rt"
-    if [[ -d "$bwt" ]]; then run git -C "$bwt" checkout --quiet --detach "$base_commit"
-    else run git worktree add --quiet --detach "$bwt" "$base_commit"; fi
-    [[ "$DRY_RUN" == 1 ]] || copy_local_files "$ROOT" "$bwt"
-    install_deps "$bwt"
-    mkdir -p "$(dirname "$cache")"
-    fingerprint_of "$bwt" "$cache" || { rm -f "$cache"; log "Couldn't compute the fingerprint at v$rt."; return 1; }
-  fi
-  if [[ "$(jq -r .hash "$cache")" == "$current" ]]; then
-    ok "native fingerprint matches v$rt (${current:0:12}, computed from the tag)"
-    R_FP[$i]=match
-    return 0
-  fi
-  (cd "$wt" && npx --no-install @expo/fingerprint fingerprint:diff "$cache" "$TMP/fp-current.json" 2>/dev/null) >"$TMP/fp-diff.json" || true
-  # Expo hashes .gitignore only to tell generated ios/ android/ (CNG) from
-  # committed ones. Un-ignoring them in a clean checkout would add their own
-  # sources to the diff, so a diff of nothing but .gitignore files can't change
-  # the native build. Anything else, or a diff we can't read, still blocks.
-  if jq -e '[.[]? | [.source, .addedSource, .removedSource, .beforeSource, .afterSource] | map(select(. != null))] as $d
-      | ($d | length) > 0 and ($d | all(length > 0 and all(.type == "file" and ((.filePath // "") | test("(^|/)\\.gitignore$")))))' \
-      "$TMP/fp-diff.json" >/dev/null 2>&1; then
-    ok "native fingerprint differs from v$rt only in .gitignore, which doesn't change the native build"
-    R_FP[$i]=gitignore-only
-    return 0
-  fi
+  R_NATIVE[$i]="$(native_changes "$out/diff.json" "$(git rev-parse "v$rt^{commit}")" "$(git -C "$wt" rev-parse HEAD)")"
+  case "$NC_VERDICT" in
+    same)
+      ok "native fingerprint matches v$rt (${NC_HASH:0:12})"
+      R_FP[$i]=match
+      return 0 ;;
+    gitignore-only)
+      ok "native fingerprint differs from v$rt only in .gitignore, which doesn't change the native build"
+      R_FP[$i]=gitignore-only
+      return 0 ;;
+  esac
   R_FP[$i]=mismatch
   log "✗ Native fingerprint differs from the v$rt store build: this needs a new store release, not an OTA."
-  log "  What changed (Expo fingerprint diff):"
-  jq -r '.[]? | "  • \(.op // "changed") \((.source // .addedSource // .removedSource // .afterSource // .beforeSource // {}) as $s | ($s.type // "?") + " " + ($s.filePath // $s.id // $s.name // ""))"' \
-    "$TMP/fp-diff.json" 2>/dev/null | sed -n 1,25p >&2 || true
+  log "  What changed (Expo fingerprint), and the commits that changed it:"
+  jq -r '.[] | "  • \(.category): \(.detail)" +
+      (if (.commits | length) > 0 then "\n" + (.commits[0:5] | map("      \(.sha[0:7]) \(.subject)") | join("\n")) else "" end)' \
+    <<<"${R_NATIVE[$i]}" | sed -n 1,60p >&2 || true
   return 1
-}
-
-# real <cmd...>: run a function for real during --dry-run. Only for local,
-# read-only work (detached worktrees, dependency installs, fingerprints).
-real() {
-  local saved="$DRY_RUN" status=0
-  DRY_RUN=0
-  "$@" || status=$?
-  DRY_RUN="$saved"
-  return "$status"
 }
 
 # prepare_check_worktree <index>: for --dry-run, a detached checkout of exactly
@@ -455,7 +426,7 @@ real() {
 # fingerprint check runs for real. Creates no branches and pushes nothing.
 # --current reuses the real run's .worktrees/current (also detached).
 prepare_check_worktree() {
-  local i="$1" ref="${R_REF[$1]}" wt sha
+  local i="$1" wt
   if [[ "${R_TARGET[$i]}" == current || "$FORCE" == 1 ]]; then
     wt="$ROOT/.worktrees/current"
     if [[ -d "$wt" && -n "$(git -C "$wt" status --porcelain --untracked-files=no)" ]]; then
@@ -464,25 +435,10 @@ prepare_check_worktree() {
     fi
   else
     wt="$ROOT/.worktrees/check-${R_TARGET[$i]}"
-    # Harbor's own scratch checkout: drop a previous run's cherry-picks.
-    if [[ -d "$wt" ]]; then git -C "$wt" cherry-pick --abort >/dev/null 2>&1 || true; git -C "$wt" reset --quiet --hard; fi
   fi
-  mkdir -p "$ROOT/.worktrees"
   log "(dry run: checking the native fingerprint in ${wt#"$ROOT"/})"
-  if [[ -d "$wt" ]]; then git -C "$wt" checkout --quiet --detach "$ref" || return 1
-  else git worktree add --quiet --detach "$wt" "$ref" || return 1; fi
-  for sha in ${CHERRIES[@]+"${CHERRIES[@]}"}; do
-    if ! git -C "$wt" cherry-pick -x "$sha" >/dev/null 2>&1; then
-      git -C "$wt" cherry-pick --abort >/dev/null 2>&1 || true
-      log "✗ Cherry-pick of $sha onto ${R_REF[$i]} conflicts; a real run would stop here."
-      return 1
-    fi
-  done
+  harbor_detached_worktree "$wt" "${R_REF[$i]}" ${CHERRIES[@]+"${CHERRIES[@]}"} || return 1
   R_WT[$i]="$wt"
-  install_deps "$wt" &&
-    for f in $HARBOR_LOCAL_FILES; do
-      if [[ -f "$ROOT/$f" && ! -e "$wt/$f" ]]; then cp -p "$ROOT/$f" "$wt/$f"; fi
-    done
 }
 
 # blocked_hint <index>: what to do when --current can't go out as an OTA.
@@ -552,10 +508,10 @@ for i in ${R_TARGET[@]+"${!R_TARGET[@]}"}; do
     # dry run that passes means the real run's check passes too.
     if ! git rev-parse -q --verify "refs/tags/v${R_RUNTIME[$i]}" >/dev/null; then
       log "(no tag v${R_RUNTIME[$i]}: the fingerprint can't be checked; see preflight)"
-    elif ! real prepare_check_worktree "$i"; then
+    elif ! prepare_check_worktree "$i"; then
       R_STATUS[$i]=failed DRY_BLOCKED=1
       continue
-    elif ! real check_fingerprint "$i"; then
+    elif ! check_fingerprint "$i"; then
       R_STATUS[$i]=blocked DRY_BLOCKED=1
       blocked_hint "$i"
       continue

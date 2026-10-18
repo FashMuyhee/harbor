@@ -191,8 +191,10 @@ struct OTAResult: Decodable, Sendable {
         var runtimeVersion: String
         var label: String?
         var status: String
-        /// match, mismatch, skipped or unchecked.
+        /// match, gitignore-only, mismatch, error, skipped or unchecked.
         var fingerprint: String?
+        /// What differs from the store build (Expo fingerprint), when checked.
+        var nativeChanges: [NativeChange]?
     }
 
     /// The runtime main couldn't be published to because it has native changes.
@@ -212,8 +214,8 @@ struct PromoteResult: Decodable, Sendable {
     var pushed: Bool
     var lastRelease: String?
     var commits: [Commit]
-    var nativeFiles: [String]
-    var nativeSinceRelease: [String]
+    /// Whether <to> after the promotion has native changes since lastRelease.
+    var native: NativeCheck.Target?
     var conflicts: [String]
 
     struct Commit: Decodable, Sendable, Identifiable {

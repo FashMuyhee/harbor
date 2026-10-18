@@ -35,4 +35,24 @@ final class OTADraft {
     var aiTask: Task<Void, Never>?
     var aiActivity: String?
     var aiError: String?
+
+    // Native check (Expo fingerprint against the store build), for the
+    // options it ran with, and per hotfix target: which commits on main since
+    // that release changed a native source.
+    var nativeCheck: NativeCheck?
+    var nativeCheckArgs: [String] = []
+    /// origin/main against each picked hotfix version (key: the versions,
+    /// sorted, comma separated): can all of main go to them, and if not,
+    /// which commits on main are native.
+    var mainNativeCheck: NativeCheck?
+    var mainNativeKey: String?
+    var mainCheckTask: Task<Void, Never>?
+    var mainCheckActivity: String?
+    var mainCheckError: String?
+    /// Hotfix: publish all of origin/main (allowed only while the check above
+    /// passes) instead of cherry-picked fixes.
+    var shipAllOfMain = false
+    var nativeTask: Task<Void, Never>?
+    var nativeActivity: String?
+    var nativeError: String?
 }

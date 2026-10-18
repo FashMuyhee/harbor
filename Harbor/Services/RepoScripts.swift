@@ -13,8 +13,10 @@ enum RepoScripts {
         ("ota.sh", "scripts/ota.sh"),
         ("ota-context.sh", "scripts/ota-context.sh"),
         ("promote.sh", "scripts/promote.sh"),
+        ("native-check.sh", "scripts/native-check.sh"),
         ("harbor-common.sh", "scripts/lib/harbor-common.sh"),
     ]
+    static let libPath = "scripts/lib/harbor-common.sh"
     static let settingsPath = "scripts/harbor.env"
     static let versionPath = "app.version.json"
     /// Local build output and the scripts' worktrees; never committed or uploaded to EAS.
@@ -123,7 +125,7 @@ enum RepoScripts {
 
     // MARK: - Install
 
-    /// Writes the missing files (or, with `replaceScripts`, all six scripts),
+    /// Writes the missing files (or, with `replaceScripts`, every script),
     /// and adds the ignore entries. Never commits. Returns the paths written.
     @discardableResult
     static func install(_ plan: Plan, repoPath: String, replaceScripts: Bool = false) throws -> [String] {
@@ -131,7 +133,12 @@ enum RepoScripts {
         let fm = FileManager.default
         var written: [String] = []
 
-        for file in files where replaceScripts || plan.missing.contains(file.path) {
+        // The scripts call into the library they shipped with, so writing any
+        // script also brings lib/harbor-common.sh up to date. It's Harbor's
+        // file (per-repo settings live in harbor.env), and it stays compatible
+        // with older copies of the other scripts.
+        let writesScript = replaceScripts || files.contains { $0.path != libPath && plan.missing.contains($0.path) }
+        for file in files where replaceScripts || plan.missing.contains(file.path) || (file.path == libPath && writesScript) {
             guard let source = resourceURL(file.resource) else {
                 throw HarborError("Harbor's copy of \(file.resource) is missing from the app bundle.")
             }

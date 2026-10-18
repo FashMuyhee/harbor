@@ -16,7 +16,6 @@ struct OTAContext: Decodable, Sendable {
         var since: Since
         var commits: [Commit]
         var files: [File]
-        var nativeRiskFiles: [String]
         var draftMessage: String
         var diff: String
         var diffTruncated: Bool
@@ -51,7 +50,6 @@ struct OTAContext: Decodable, Sendable {
         var path: String
         var additions: Int?
         var deletions: Int?
-        var native: Bool
     }
 
     static func load(repoPath: String, args: [String]) async throws -> OTAContext {
@@ -137,12 +135,12 @@ enum ClaudeCLI {
                       message: signedOut ? "Not signed in. Run `claude` in Terminal and use /login with your Claude account." : String(text.prefix(300)))
     }
 
-    static func review(project: ProjectRef, context: OTAContext, options: String, model: String?) async throws -> ClaudeReview {
+    static func review(project: ProjectRef, context: OTAContext, native: NativeCheck?, options: String, model: String?) async throws -> ClaudeReview {
         let dir = FileManager.default.temporaryDirectory.appending(path: "harbor-claude-\(UUID().uuidString)", directoryHint: .isDirectory)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         defer { try? FileManager.default.removeItem(at: dir) }
         let promptFile = dir.appending(path: "prompt.md")
-        guard FileManager.default.createFile(atPath: promptFile.path, contents: Data(prompt(project: project, context: context, options: options).utf8),
+        guard FileManager.default.createFile(atPath: promptFile.path, contents: Data(prompt(project: project, context: context, native: native, options: options).utf8),
                                              attributes: [.posixPermissions: 0o600]) else {
             throw HarborError("Couldn't write the review prompt.")
         }
@@ -176,7 +174,7 @@ enum ClaudeCLI {
 
     // MARK: - Prompt
 
-    private static func prompt(project: ProjectRef, context: OTAContext, options: String) -> String {
+    private static func prompt(project: ProjectRef, context: OTAContext, native: NativeCheck?, options: String) -> String {
         var p = """
         # OTA review for \(project.name)
 
@@ -186,8 +184,9 @@ enum ClaudeCLI {
         Background:
         - An OTA can only change JS and assets. If the new JS calls native code that the installed store binary doesn't have \
         (a new or upgraded native module, config-plugin or app.config native change), users on that binary crash.
-        - Harbor separately enforces Expo's native fingerprint check before publishing. Don't declare the update natively safe; \
-        instead list in nativeConcerns anything in the changes that looks native-affecting. Files flagged as native are a hint, not proof.
+        - Harbor decides native compatibility exactly, with Expo's native fingerprint, and blocks publishing on a mismatch. \
+        Its result is below when it has been run; treat it as the truth. In nativeConcerns, note risks it can't see \
+        (JS that assumes a newer native module, or a native capability the installed binary may lack); don't re-guess it from file names.
         \(context.forceRuntime ? "- This is a FORCE-RUNTIME publish: current main's JS goes to OLDER installed binaries. Be strict about native concerns.\n" : "")
         How to choose suggestions:
         - suggestCritical: true only for crash, security or data-loss fixes users need on this launch; otherwise false.
@@ -206,7 +205,15 @@ enum ClaudeCLI {
             }
             p += "\n### Changed files (\(t.files.count))\n"
             for f in t.files.prefix(200) {
-                p += "- \(f.path) +\(f.additions ?? 0) -\(f.deletions ?? 0)\(f.native ? " [native]" : "")\n"
+                p += "- \(f.path) +\(f.additions ?? 0) -\(f.deletions ?? 0)\n"
+            }
+            if let check = native?.targets.first(where: { $0.target == t.target }) {
+                p += "\n### Native check (Expo fingerprint vs the \(check.tag) store build): \(check.verdict)\n"
+                for c in check.changes.prefix(40) {
+                    p += "- \(c.category): \(c.detail)\(c.commits.isEmpty ? "" : " (" + c.commits.prefix(3).map { $0.sha.prefix(7) + " " + $0.subject }.joined(separator: "; ") + ")")\n"
+                }
+            } else {
+                p += "\n### Native check: not run yet (Harbor runs it before publishing).\n"
             }
             p += "\n### Diff\(t.diffTruncated ? " (truncated from \(t.diffBytes / 1024) KB; lockfiles and binaries excluded)" : "")\n```diff\n\(t.diff)\n```\n"
         }
