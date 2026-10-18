@@ -112,6 +112,12 @@ final class AppModel {
         selection = .jobs
     }
 
+    /// Queues a copy of a failed or cancelled job and shows it.
+    func retry(_ job: Job) {
+        guard let copy = jobs.retry(job) else { return }
+        showJob(copy)
+    }
+
     func showProject(_ id: UUID, tab: ProjectTab) {
         projectTabs[id] = tab
         selection = .project(id)

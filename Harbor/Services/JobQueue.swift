@@ -47,6 +47,11 @@ final class Job: Identifiable {
     var logFile: URL?
     /// Restored from history: the log is read back from `logFile` on demand.
     private(set) var isRestored = false
+    /// The job this one retries, if any.
+    private(set) var retryOf: UUID?
+    /// Ran with extra environment (not kept in history), so a restored copy
+    /// can't be retried faithfully.
+    private let needsEnv: Bool
 
     @ObservationIgnored var process: ScriptProcess?
     /// For `.store` jobs: the in-app work, cancelled by Cancel.
@@ -55,6 +60,8 @@ final class Job: Identifiable {
     /// Runs once if the job succeeds, e.g. Release's store upload after the
     /// build. Not kept in history: a relaunch mid-build drops it.
     @ObservationIgnored var onSuccess: (@MainActor (Job) -> Void)?
+    /// For `.store` jobs: the in-app work, kept so Retry can run it again.
+    @ObservationIgnored var work: (@MainActor (_ log: @escaping @MainActor (String) -> Void) async throws -> Void)?
     @ObservationIgnored private var logHandle: FileHandle?
 
     init(project: ProjectRef, kind: Kind, title: String, script: String, args: [String], extraEnv: [String: String] = [:]) {
@@ -66,6 +73,24 @@ final class Job: Identifiable {
         self.script = script
         self.args = args
         self.extraEnv = extraEnv
+        self.needsEnv = !extraEnv.isEmpty
+    }
+
+    /// Failed or cancelled, and everything it needs to run again is still here:
+    /// a restored job has lost its environment and, for store jobs, its work.
+    var canRetry: Bool {
+        guard status == .failed || status == .cancelled else { return false }
+        return kind == .store ? work != nil : !(isRestored && needsEnv)
+    }
+
+    /// A fresh queued copy of this job, with the same command, environment
+    /// and follow-up.
+    func retryCopy() -> Job {
+        let copy = Job(project: project, kind: kind, title: title, script: script, args: args, extraEnv: extraEnv)
+        copy.retryOf = id
+        copy.onSuccess = onSuccess
+        copy.work = work
+        return copy
     }
 
     var commandLine: String { Shell.command(script, args) }
@@ -118,12 +143,14 @@ final class Job: Identifiable {
         var resultData: Data?
         var failure: String?
         var logFile: URL?
+        var retryOf: UUID?
+        var needsEnv: Bool?
     }
 
     var record: Record {
         Record(id: id, project: project, kind: kind, title: title, script: script, args: args, status: status,
                queuedAt: queuedAt, startedAt: startedAt, endedAt: endedAt, resultData: resultData,
-               failure: failure, logFile: logFile)
+               failure: failure, logFile: logFile, retryOf: retryOf, needsEnv: needsEnv)
     }
 
     init(record r: Record) {
@@ -140,6 +167,8 @@ final class Job: Identifiable {
         resultData = r.resultData
         failure = r.failure
         logFile = r.logFile
+        retryOf = r.retryOf
+        needsEnv = r.needsEnv ?? false
         isRestored = true
         if r.status.isActive {
             // Harbor quit while it was queued or running.
@@ -302,6 +331,17 @@ final class JobQueue {
         }
     }
 
+    /// Queues a copy of a failed or cancelled job; it waits its turn like any other.
+    @discardableResult
+    func retry(_ job: Job) -> Job? {
+        guard job.canRetry else { return nil }
+        let copy = job.retryCopy()
+        if copy.kind == .store, let work = copy.work {
+            return startInApp(copy, work: work)
+        }
+        return enqueue(copy)
+    }
+
     func clearFinished() {
         jobs.removeAll { !$0.status.isActive }
         saveHistory()
@@ -364,11 +404,16 @@ final class JobQueue {
     @discardableResult
     func runInApp(project: ProjectRef, title: String, summary: [String],
                   work: @escaping @MainActor (_ log: @escaping @MainActor (String) -> Void) async throws -> Void) -> Job {
-        let job = Job(project: project, kind: .store, title: title, script: "harbor", args: summary)
+        startInApp(Job(project: project, kind: .store, title: title, script: "harbor", args: summary), work: work)
+    }
+
+    private func startInApp(_ job: Job, work: @escaping @MainActor (_ log: @escaping @MainActor (String) -> Void) async throws -> Void) -> Job {
+        job.work = work
         job.status = .running
         job.startedAt = .now
         jobs.append(job)
         job.openLog()
+        if job.retryOf != nil { job.append(.stderr, "── Retry ──") }
         saveHistory()
         job.task = Task { [weak self] in
             do {
@@ -396,6 +441,8 @@ final class JobQueue {
         }
         job.append(.stderr, "── \(job.status.rawValue.capitalized) after \(Fmt.duration(job.duration ?? 0)) ──")
         job.closeLog()
+        // Kept on a failure so Retry can run it again.
+        if job.status == .succeeded { job.work = nil }
         onFinish?(job)
         saveHistory()
     }
@@ -411,6 +458,7 @@ final class JobQueue {
             finish(job, failure: error.localizedDescription)
             return
         }
+        if job.retryOf != nil { job.append(.stderr, "── Retry ──") }
         job.append(.stderr, "$ cd \(job.project.repoPath)")
         job.append(.stderr, "$ \(job.commandLine)")
 
@@ -450,8 +498,11 @@ final class JobQueue {
         job.append(.stderr, "── \(job.status.rawValue.capitalized)\(job.failure.map { " (\($0))" } ?? "") after \(Fmt.duration(job.duration ?? 0)) ──")
         job.closeLog()
         onFinish?(job)
-        if job.status == .succeeded { job.onSuccess?(job) }
-        job.onSuccess = nil
+        // Kept on a failure so Retry carries it to the copy.
+        if job.status == .succeeded {
+            job.onSuccess?(job)
+            job.onSuccess = nil
+        }
         schedule()
     }
 }

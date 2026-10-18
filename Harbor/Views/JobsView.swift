@@ -58,6 +58,9 @@ struct JobsView: View {
                     if job.status.isActive {
                         Button("Cancel", role: .destructive) { model.jobs.cancel(job) }
                     } else {
+                        if job.canRetry {
+                            Button("Retry") { model.retry(job) }
+                        }
                         Button("Remove from History") { model.jobs.remove(job) }
                     }
                 }
@@ -151,37 +154,16 @@ struct JobDetailView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             VStack(alignment: .leading, spacing: 12) {
-                HStack(alignment: .center, spacing: 12) {
-                    IconBadge(systemImage: job.kind.systemImage, tone: job.status.tone == .neutral ? .accent : job.status.tone, size: 36)
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text(job.title).font(.geist(.title3)).lineLimit(1)
-                        HStack(spacing: 6) {
-                            Chip(text: job.status.rawValue.capitalized, tone: job.status.tone)
-                            Chip(text: job.kind.label, systemImage: job.kind.systemImage)
-                            Text(job.project.name).font(.geist(.caption)).foregroundStyle(.secondary)
-                        }
+                // Side by side when there's room; actions drop below the title in a narrow window.
+                ViewThatFits(in: .horizontal) {
+                    HStack(alignment: .center, spacing: 12) {
+                        heading
+                        Spacer(minLength: 12)
+                        actions
                     }
-                    Spacer()
-                    if let tab = originTab {
-                        Button("Back to \(tab == .ota ? "OTA" : tab.rawValue)", systemImage: "chevron.backward") {
-                            model.showProject(job.project.id, tab: tab)
-                        }
-                        .help("Back to the \(job.project.name) form this job came from")
-                    }
-                    if job.status.isActive {
-                        Button("Cancel", systemImage: "stop.fill", role: .destructive) { model.jobs.cancel(job) }
-                            .disabled(job.status == .cancelling)
-                            .help("Stop this job and every process it started")
-                    }
-                    IconButton("Copy Log", systemImage: "doc.on.doc", help: "Copy the whole log") {
-                        NSPasteboard.general.clearContents()
-                        NSPasteboard.general.setString(job.fullLog, forType: .string)
-                        model.toasts.show(.success, "Log copied", message: "\(job.fullLog.split(separator: "\n").count) lines")
-                    }
-                    if let file = job.logFile {
-                        IconButton("Show Log File", systemImage: "folder", help: "Show the log file in Finder") {
-                            NSWorkspace.shared.activateFileViewerSelecting([file])
-                        }
+                    VStack(alignment: .leading, spacing: 10) {
+                        heading
+                        HStack(spacing: 8) { actions }
                     }
                 }
                 Text("$ " + job.commandLine).font(.code(.caption)).foregroundStyle(.secondary).textSelection(.enabled).lineLimit(2)
@@ -200,15 +182,23 @@ struct JobDetailView: View {
                 .font(.geist(.caption))
                 .foregroundStyle(.secondary)
                 if let failure = job.failure {
-                    Notice(.danger, "This job failed", message: failure)
+                    Notice(.danger, "This job failed", message: failure) {
+                        if job.canRetry {
+                            Button("Retry", systemImage: "arrow.clockwise") { model.retry(job) }
+                                .help("Run this job again with the same settings")
+                        }
+                    }
                 }
                 if let result = job.prettyResult {
                     DisclosureGroup("Result") {
                         ScrollView {
                             Text(result).font(.code(.caption)).textSelection(.enabled)
+                                .fixedSize(horizontal: false, vertical: true)
                                 .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(10)
                         }
-                        .frame(maxHeight: 180)
+                        .frame(maxHeight: 240)
+                        .background(.quaternary.opacity(0.35), in: .rect(cornerRadius: Radius.small, style: .continuous))
                     }
                     .font(.geist(.callout, .medium))
                 }
@@ -219,21 +209,65 @@ struct JobDetailView: View {
         }
         .task(id: job.id) { job.loadLogIfNeeded() }
     }
+
+    private var heading: some View {
+        HStack(alignment: .center, spacing: 12) {
+            IconBadge(systemImage: job.kind.systemImage, tone: job.status.tone == .neutral ? .accent : job.status.tone, size: 36)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(job.title).font(.geist(.title3)).lineLimit(2)
+                HStack(spacing: 6) {
+                    Chip(text: job.status.rawValue.capitalized, tone: job.status.tone)
+                    Chip(text: job.kind.label, systemImage: job.kind.systemImage)
+                    Text(job.project.name).font(.geist(.caption)).foregroundStyle(.secondary).lineLimit(1)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder private var actions: some View {
+        if let tab = originTab {
+            Button("Back to \(tab == .ota ? "OTA" : tab.rawValue)", systemImage: "chevron.backward") {
+                model.showProject(job.project.id, tab: tab)
+            }
+            .help("Back to the \(job.project.name) form this job came from")
+        }
+        if job.status.isActive {
+            Button("Cancel", systemImage: "stop.fill", role: .destructive) { model.jobs.cancel(job) }
+                .disabled(job.status == .cancelling)
+                .help("Stop this job and every process it started")
+        } else if job.canRetry {
+            Button("Retry", systemImage: "arrow.clockwise") { model.retry(job) }
+                .help("Run this job again with the same settings")
+        }
+        IconButton("Copy Log", systemImage: "doc.on.doc", help: "Copy the whole log") {
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(job.fullLog, forType: .string)
+            model.toasts.show(.success, "Log copied", message: "\(job.fullLog.split(separator: "\n").count) lines")
+        }
+        if let file = job.logFile {
+            IconButton("Show Log File", systemImage: "folder", help: "Show the log file in Finder") {
+                NSWorkspace.shared.activateFileViewerSelecting([file])
+            }
+        }
+    }
 }
 
 struct LogView: View {
     let job: Job
     @State private var follow = true
+    /// Long lines wrap to the pane's width; off, they scroll sideways.
+    @AppStorage("jobLogWrap") private var wrap = true
 
     var body: some View {
         // Follow by anchoring to the bottom as the log grows. scrollTo(_:)
         // would also scroll any Form this log sits in.
-        ScrollView([.vertical, .horizontal]) {
+        ScrollView(wrap ? .vertical : [.vertical, .horizontal]) {
             LazyVStack(alignment: .leading, spacing: 0) {
                 ForEach(job.lines) { line in
                     Text(line.text.isEmpty ? " " : line.text)
                         .foregroundStyle(color(for: line.text))
-                        .fixedSize(horizontal: true, vertical: false)
+                        .fixedSize(horizontal: !wrap, vertical: true)
+                        .frame(maxWidth: wrap ? .infinity : nil, alignment: .leading)
                 }
             }
             .font(.geist(size: 11.5, mono: true))
@@ -244,9 +278,13 @@ struct LogView: View {
         .defaultScrollAnchor(follow ? .bottomLeading : nil, for: .sizeChanges)
         .background(Color(nsColor: .textBackgroundColor))
         .overlay(alignment: .bottomTrailing) {
-            Toggle(isOn: $follow) { Label("Follow", systemImage: "arrow.down.to.line") }
-                .toggleStyle(.button).controlSize(.small).padding(8)
-                .help(follow ? "Following new lines. Click to stop scrolling with the log" : "Click to keep the newest lines in view")
+            HStack(spacing: 6) {
+                Toggle(isOn: $wrap) { Label("Wrap", systemImage: "text.word.spacing") }
+                    .help(wrap ? "Wrapping long lines. Click to scroll them sideways instead" : "Click to wrap long lines to the window")
+                Toggle(isOn: $follow) { Label("Follow", systemImage: "arrow.down.to.line") }
+                    .help(follow ? "Following new lines. Click to stop scrolling with the log" : "Click to keep the newest lines in view")
+            }
+            .toggleStyle(.button).controlSize(.small).padding(8)
         }
     }
 

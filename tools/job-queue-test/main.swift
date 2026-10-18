@@ -80,6 +80,24 @@ func runTests() async -> Bool {
     await waitIdle()
     check(failing.status == .failed, "non-zero exit marks the job failed")
 
+    // 4b. Retry queues a fresh copy of a failed job; a success can't be retried.
+    check(failing.canRetry, "a failed job can be retried")
+    let retried = queue.retry(failing)
+    check(retried != nil && retried!.id != failing.id && retried!.args == failing.args, "retry copies the command")
+    await waitIdle()
+    check(retried?.lines.contains { $0.text == "── Retry ──" } == true, "the retry's log says so")
+    check(!build1.canRetry && queue.retry(build1) == nil, "a succeeded job isn't retried")
+    var storeRuns = 0
+    let store = queue.runInApp(project: a, title: "store", summary: []) { _ in
+        storeRuns += 1
+        if storeRuns == 1 { throw HarborError("first try fails") }
+    }
+    await waitIdle()
+    check(store.status == .failed && store.canRetry, "a failed in-app job can be retried")
+    let storeRetry = queue.retry(store)
+    await waitIdle()
+    check(storeRetry?.status == .succeeded && storeRuns == 2, "retry runs the in-app work again")
+
     // 5. History: everything reloads, logs come back from disk, and a job
     //    that was running when Harbor quit is marked as such.
     let running = job(a, .build, "interrupted", 30)
@@ -93,6 +111,9 @@ func runTests() async -> Bool {
     let restoredRunning = reloaded.job(id: running.id)
     check(restoredRunning?.status == .failed && restoredRunning?.failure == "Harbor quit while it was running",
           "a job running at quit is marked interrupted")
+    check(reloaded.job(id: failing.id)?.canRetry == true, "a restored script job can be retried")
+    check(reloaded.job(id: store.id)?.canRetry == false, "a restored in-app job can't (its work is gone)")
+    check(reloaded.job(id: retried!.id)?.retryOf == failing.id, "history remembers what a job retried")
     queue.cancelAll()
     await queue.waitForRunningJobs(timeout: .seconds(12))
     check(running.status == .cancelled, "cancelAll stops running jobs")
