@@ -11,7 +11,14 @@ struct HarborApp: App {
         BundledFonts.register()
         let container: ModelContainer
         do {
-            container = try ModelContainer(for: Project.self)
+            // Harbor isn't sandboxed, so the default store would be
+            // ~/Library/Application Support/default.store, a path every other
+            // unsandboxed SwiftData app shares. One of them opening it with its
+            // own schema wipes our projects, so keep the store in our folder.
+            let folder = URL.applicationSupportDirectory.appending(path: "Harbor", directoryHint: .isDirectory)
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            let config = ModelConfiguration(url: folder.appending(path: "Harbor.store"))
+            container = try ModelContainer(for: Project.self, configurations: config)
         } catch {
             fatalError("Couldn't open Harbor's project store: \(error)")
         }
