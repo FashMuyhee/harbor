@@ -403,9 +403,31 @@ struct ReleaseTab: View {
     @State private var push = true
     @State private var previewJobID: UUID?
     @State private var previewArgs: [String] = []
+    /// HEAD when the preview ran: switching branch (or pulling) afterwards needs a new preview.
+    @State private var previewHead: String?
     @State private var confirming = false
 
+    /// What the user clicked while on the wrong branch, held until they switch or cancel.
+    enum GuardedAction { case preview, run }
+    @State private var branches: GitBranches?
+    @State private var wrongBranchAction: GuardedAction?
+    @State private var switchingBranch = false
+
     private var local: LocalVersionFile? { LocalVersionFile.read(repoPath: project.repoPath) }
+
+    /// release.sh refuses to run anywhere else (scripts/harbor.env, default main).
+    private var baseBranch: String { RepoScripts.baseBranch(repoPath: project.repoPath) }
+    private var currentBranchName: String {
+        guard let branches else { return "?" }
+        return branches.current ?? "detached HEAD at \(branches.headSHA)"
+    }
+    private var onWrongBranch: Bool { branches.map { $0.current != baseBranch } ?? false }
+    private var branchSwitchBlocker: String? {
+        if model.jobs.hasActiveJob(for: project.id, kinds: [.build, .ota, .preview, .store]) {
+            return "A job is running for \(project.name). Switch when it finishes."
+        }
+        return branches?.switchBlocker(to: baseBranch)
+    }
 
     /// The version in app.version.json was bumped but never released (no tag
     /// v<version>, and above every release), so it can ship as is.
@@ -442,10 +464,12 @@ struct ReleaseTab: View {
     }
 
     private var previewJob: Job? { model.jobs.job(id: previewJobID) }
-    private var previewIsCurrent: Bool { previewJob != nil && previewArgs == args }
+    private var previewIsCurrent: Bool {
+        previewJob != nil && previewArgs == args && (branches == nil || previewHead == branches?.headSHA)
+    }
     private var canRun: Bool {
         previewIsCurrent && previewJob?.status == .succeeded && previewJob?.releaseResult?.ok == true
-            && !model.jobs.hasActiveJob(for: project.id, kinds: [.build])
+            && !model.jobs.hasActiveJob(for: project.id, kinds: [.build]) && !onWrongBranch
     }
 
     var body: some View {
@@ -463,6 +487,19 @@ struct ReleaseTab: View {
                 FlowStepper(steps: steps)
                     .listRowInsets(EdgeInsets())
                     .listRowBackground(Color.clear)
+            }
+
+            if onWrongBranch {
+                Section {
+                    Notice(.warning, "You're on \(currentBranchName). Releases are built from \(baseBranch).",
+                           message: branchSwitchBlocker ?? "release.sh only builds from \(baseBranch). Switch the checkout before you preview or run.",
+                           systemImage: "arrow.triangle.branch") {
+                        Button(switchingBranch ? "Switching…" : "Switch to \(baseBranch)", systemImage: "arrow.triangle.swap") {
+                            switchToBase(then: nil)
+                        }
+                        .disabled(branchSwitchBlocker != nil || switchingBranch)
+                    }
+                }
             }
 
             Section {
@@ -515,7 +552,7 @@ struct ReleaseTab: View {
             Section {
                 HStack {
                     IconButton("Reset", systemImage: "arrow.counterclockwise", help: "Back to the default options and clear the preview") { resetForm() }
-                    Button("Preview (dry run)", systemImage: "eye") { preview() }
+                    Button("Preview (dry run)", systemImage: "eye") { guarded(.preview) }
                         .controlSize(.large)
                         .help("Check the tree, branch, toolchain and keys without changing anything")
                     Spacer()
@@ -523,7 +560,7 @@ struct ReleaseTab: View {
                         Label("Options changed, preview again", systemImage: "arrow.triangle.2.circlepath")
                             .font(.geist(.caption, .medium)).foregroundStyle(Tone.warning.color)
                     }
-                    Button("Run Release…", systemImage: "paperplane.fill") { confirming = true }
+                    Button("Run Release…", systemImage: "paperplane.fill") { guarded(.run) }
                         .buttonStyle(.borderedProminent)
                         .controlSize(.large)
                         .disabled(!canRun)
@@ -559,6 +596,62 @@ struct ReleaseTab: View {
             Button("Release \(targetVersion ?? "")") { run() }
         } message: {
             Text(summary)
+        }
+        .alert("Wrong branch: you're on \(currentBranchName)",
+               isPresented: Binding(get: { wrongBranchAction != nil }, set: { if !$0 { wrongBranchAction = nil } }),
+               presenting: wrongBranchAction) { action in
+            if branchSwitchBlocker == nil {
+                Button(action == .preview ? "Switch to \(baseBranch) and Preview" : "Switch to \(baseBranch)") {
+                    switchToBase(then: action == .preview ? .preview : nil)
+                }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: { action in
+            let what = action == .preview ? "previewing" : "releasing"
+            if let blocker = branchSwitchBlocker {
+                Text("Releases are built from \(baseBranch), so Harbor stopped before \(what). \(blocker)")
+            } else if action == .run {
+                Text("Releases are built from \(baseBranch), so Harbor stopped before releasing. After switching, run the preview again: it has to pass on \(baseBranch).")
+            } else {
+                Text("Releases are built from \(baseBranch), so Harbor stopped before \(what). Nothing has run yet.")
+            }
+        }
+        .readingBranches(of: project, model: model, into: $branches)
+    }
+
+    /// Checks the checked-out branch right before a preview or run (the user's
+    /// terminal can switch it at any time). On the wrong branch nothing is
+    /// queued: an alert offers to switch to the base branch instead.
+    private func guarded(_ action: GuardedAction) {
+        Task {
+            if let fresh = try? await GitBranches.load(repoPath: project.repoPath) { branches = fresh }
+            if onWrongBranch {
+                wrongBranchAction = action
+                return
+            }
+            switch action {
+            case .preview: preview()
+            case .run: if canRun { confirming = true }
+            }
+        }
+    }
+
+    private func switchToBase(then next: GuardedAction?) {
+        guard let current = branches, branchSwitchBlocker == nil, !switchingBranch else { return }
+        let base = baseBranch, repoPath = project.repoPath, ref = project.ref, name = project.name
+        switchingBranch = true
+        Task {
+            defer { switchingBranch = false }
+            do {
+                try await current.switchTo(base, repoPath: repoPath)
+                branches = try? await GitBranches.load(repoPath: repoPath)
+                model.toasts.show(.success, "Switched to \(base)", message: name)
+                if next == .preview, !onWrongBranch { preview() }
+                await model.status.refresh(ref)
+            } catch {
+                model.toasts.show(.danger, "Couldn't switch to \(base)", message: error.localizedDescription)
+                branches = try? await GitBranches.load(repoPath: repoPath)
+            }
         }
     }
 
@@ -614,10 +707,12 @@ struct ReleaseTab: View {
         push = true
         previewJobID = nil
         previewArgs = []
+        previewHead = nil
     }
 
     private func preview() {
         previewArgs = args
+        previewHead = branches?.headSHA
         let job = model.jobs.enqueue(Job(project: project.ref, kind: .preview, title: "Release preview \(targetVersion ?? "")",
                                          script: "scripts/release.sh", args: args + ["--dry-run"]))
         previewJobID = job.id

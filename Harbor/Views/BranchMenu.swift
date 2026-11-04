@@ -58,6 +58,51 @@ struct GitBranches: Sendable, Equatable {
             .prefix(limit))
         return b
     }
+
+    /// Why Harbor can't switch this checkout to `name`, or nil when it can.
+    func switchBlocker(to name: String) -> String? {
+        if changedFiles > 0 {
+            return "\(changedFiles) tracked file(s) have uncommitted changes. Commit or stash them, then switch to \(name)."
+        }
+        if let path = elsewhere[name] {
+            return "\(name) is checked out in another worktree (\(path)), so git won't check it out here too."
+        }
+        if !local.contains(name) && !remoteOnly.contains(name) {
+            return "There's no \(name) branch here or on origin. Fetch from origin (branch menu) or check scripts/harbor.env."
+        }
+        return nil
+    }
+
+    /// Runs `git switch` to `name`, tracking origin's branch when there's no
+    /// local one. Throws git's error. The caller checks `switchBlocker` first.
+    func switchTo(_ name: String, repoPath: String) async throws {
+        let track = !local.contains(name) && remoteOnly.contains(name)
+        let command = track ? "git switch --track " + Shell.quote("origin/\(name)") : "git switch " + Shell.quote(name)
+        let out = try await ScriptProcess.capture(command: command, directory: repoPath, environment: JobEnvironment.base())
+        guard out.termination.succeeded else { throw HarborError(String(out.stderr.suffix(300))) }
+    }
+}
+
+extension RepoScripts {
+    /// The branch releases are cut from: HARBOR_BASE_BRANCH in
+    /// scripts/harbor.env (the same value release.sh checks), else "main".
+    static func baseBranch(repoPath: String) -> String {
+        let url = URL(fileURLWithPath: repoPath).appendingPathComponent(settingsPath)
+        guard let text = try? String(contentsOf: url, encoding: .utf8) else { return "main" }
+        for name in ["HARBOR_BASE_BRANCH", "RELEASE_BRANCH"] {
+            // `: "${NAME:=value}"` (what Harbor writes) or a plain `NAME=value`.
+            let pattern = #"^\s*(?::\s*"\$\{"# + name + #":=([^}"]+)\}"|(?:export\s+)?"# + name + #"=["']?([^"'\s#]+))"#
+            guard let regex = try? NSRegularExpression(pattern: pattern, options: .anchorsMatchLines),
+                  let match = regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)) else { continue }
+            for group in 1...2 {
+                if let range = Range(match.range(at: group), in: text) {
+                    let value = text[range].trimmingCharacters(in: .whitespaces)
+                    if !value.isEmpty { return value }
+                }
+            }
+        }
+        return "main"
+    }
 }
 
 /// Shows the checked-out branch in an app's header and switches branches.
@@ -206,6 +251,15 @@ struct BranchMenu: View {
             } catch {
                 model.toasts.show(.danger, "git didn't run", message: error.localizedDescription)
             }
+        }
+    }
+}
+
+extension View {
+    /// Re-reads the repo's branches after each status refresh, like BranchMenu.
+    func readingBranches(of project: Project, model: AppModel, into branches: Binding<GitBranches?>) -> some View {
+        task(id: "\(project.id)|\(model.status.reports[project.id]?.generatedAt ?? "")") {
+            if let b = try? await GitBranches.load(repoPath: project.repoPath) { branches.wrappedValue = b }
         }
     }
 }
