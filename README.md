@@ -29,6 +29,10 @@ APIs directly, and shows what is live where.
 - Uploads go straight to the stores from Harbor (no `eas submit`): the App
   Store Connect build-upload API for `.ipa`, and the Play Edits API for `.aab`
   (streamed from disk, then validated and committed).
+- Uploads survive a bad connection: the log shows progress and speed every
+  30 seconds, a piece that drops or slows below 32 KB/s for 2 minutes is sent
+  again on its own (up to 5 tries), and Play uploads resume from what Google
+  already has instead of starting over.
 - **Check** validates the upload against each store without changing
   anything. Each store passes Check on its own, so a Play problem doesn't
   block the App Store, or the other way round.

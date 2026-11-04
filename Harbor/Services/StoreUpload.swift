@@ -34,7 +34,7 @@ enum StoreUpload {
     static func uploadPlay(_ r: PlayRequest, account: PlayServiceAccount, commit: Bool, log: @escaping Log) async throws -> Int {
         guard let size = fileSize(r.bundle) else { throw HarborError("No bundle at \(r.bundle.path).") }
         let client = GooglePlayClient(account: account)
-        let token = try await client.accessToken()
+        var token = try await client.accessToken()
         let app = "applications/\(r.packageName)"
         struct Edit: Decodable { var id: String }
         let edit = try JSONDecoder().decode(Edit.self, from: try await client.call("POST", "\(app)/edits", token: token))
@@ -42,6 +42,7 @@ enum StoreUpload {
         var committed = false
         defer {
             if !committed {
+                let token = token
                 Task { _ = try? await client.call("DELETE", "\(app)/edits/\(edit.id)", token: token) }
             }
         }
@@ -55,25 +56,18 @@ enum StoreUpload {
             }
         }
 
-        // Streamed from disk: URLSession reads the file as it sends it.
+        // Resumable: sent in chunks, so a dropped or crawling connection
+        // resumes from what Google has instead of resending the whole bundle.
         await log("Play: uploading \(r.bundle.lastPathComponent) (\(byteCount(size)))…")
-        var request = URLRequest(url: URL(string:
-            "https://androidpublisher.googleapis.com/upload/androidpublisher/v3/\(app)/edits/\(edit.id)/bundles?uploadType=media")!)
-        request.httpMethod = "POST"
-        request.timeoutInterval = 600
-        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-        request.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
-        let (data, response) = try await URLSession.shared.upload(
-            for: request, fromFile: r.bundle, delegate: UploadProgress(label: "Play", log: log))
-        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
-        guard (200..<300).contains(status) else {
-            struct GError: Decodable { struct E: Decodable { var message: String? }; var error: E }
-            let message = (try? JSONDecoder().decode(GError.self, from: data))?.error.message
-            throw HarborError("Play bundle upload HTTP \(status)\(message.map { " — \($0)" } ?? "")")
-        }
+        let tokens = TokenBox(client: client, first: token)
+        let data = try await Transfer.resumableUpload(
+            start: URL(string: "https://androidpublisher.googleapis.com/upload/androidpublisher/v3/\(app)/edits/\(edit.id)/bundles?uploadType=resumable")!,
+            file: r.bundle, contentType: "application/octet-stream", token: { try await tokens.current() }, label: "Play", log: log)
         struct Bundle: Decodable { var versionCode: Int; var sha256: String? }
         let bundle = try JSONDecoder().decode(Bundle.self, from: data)
         await log("✓ Play: bundle uploaded, versionCode \(bundle.versionCode)")
+        // A slow upload can outlast the first token (1 hour).
+        token = try await tokens.current()
         if let expected = r.expectedVersionCode, expected != bundle.versionCode {
             throw HarborError("The bundle is versionCode \(bundle.versionCode), but \(r.versionName) should be \(expected).")
         }
@@ -130,7 +124,7 @@ enum StoreUpload {
         return IPAInfo(version: version, buildNumber: build, bundleID: plist["CFBundleIdentifier"] as? String ?? "")
     }
 
-    static func uploadAppStore(_ r: AppStoreRequest, credentials: ASCCredentials, commit: Bool, log: Log) async throws {
+    static func uploadAppStore(_ r: AppStoreRequest, credentials: ASCCredentials, commit: Bool, log: @escaping Log) async throws {
         guard let size = fileSize(r.ipa) else { throw HarborError("No .ipa at \(r.ipa.path).") }
         let asc = AppStoreConnectClient(credentials: credentials)
         let info = try await ipaInfo(r.ipa)
@@ -208,10 +202,13 @@ enum StoreUpload {
     }
 
     /// Each part is read from disk on its own, so only one part is in memory.
-    /// The signed part URLs are never logged.
-    @concurrent private static func sendParts(of file: URL, _ operations: [Operation], log: Log) async throws {
+    /// A part that drops or crawls is sent again on its own (Transfer), not
+    /// the whole file. The signed part URLs are never logged.
+    @concurrent static func sendParts(of file: URL, _ operations: [Operation], limits: Transfer.Limits = .standard,
+                                      log: @escaping Log) async throws {
         let handle = try FileHandle(forReadingFrom: file)
         defer { try? handle.close() }
+        let total = operations.reduce(Int64(0)) { $0 + ($1.length ?? 0) }
         var lastReported = -1
         for (index, op) in operations.enumerated() {
             try Task.checkCancellation()
@@ -220,12 +217,14 @@ enum StoreUpload {
             guard let url = URL(string: op.url) else { throw HarborError("Upload part \(index + 1) has a bad URL.") }
             var request = URLRequest(url: url)
             request.httpMethod = op.method ?? "PUT"
-            request.timeoutInterval = 600
             for header in op.requestHeaders ?? [] { request.setValue(header.value, forHTTPHeaderField: header.name) }
-            let (_, response) = try await URLSession.shared.upload(for: request, from: part)
-            let status = (response as? HTTPURLResponse)?.statusCode ?? 0
-            guard (200..<300).contains(status) else {
-                throw HarborError("App Store upload part \(index + 1)/\(operations.count) failed: HTTP \(status)")
+            let span = Transfer.Span(label: "App Store", offset: op.offset ?? 0, total: total)
+            try await Transfer.retrying("App Store: part \(index + 1)/\(operations.count)", limits: limits, log: log) { _ in
+                let (_, response) = try await Transfer.send(request, body: .data(part), span: span, limits: limits, log: log)
+                try Transfer.ServerBusy.check(response.statusCode)
+                guard (200..<300).contains(response.statusCode) else {
+                    throw HarborError("App Store upload part \(index + 1)/\(operations.count) failed: HTTP \(response.statusCode)")
+                }
             }
             let percent = (index + 1) * 100 / operations.count
             if percent / 10 > lastReported / 10 || index == operations.count - 1 {
@@ -307,30 +306,23 @@ enum StoreUpload {
 
     static func byteCount(_ n: Int64) -> String { ByteCountFormatter.string(fromByteCount: n, countStyle: .file) }
 
-    /// Logs a streamed upload's progress every 10%.
-    private final class UploadProgress: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
-        let label: String
-        let log: Log
-        private var lastDecile = -1
-        private let lock = NSLock()
+    /// A Play access token, renewed before its hour runs out.
+    private actor TokenBox {
+        let client: GooglePlayClient
+        private var token: String
+        private var issued = ContinuousClock.now
 
-        init(label: String, log: @escaping Log) {
-            self.label = label
-            self.log = log
+        init(client: GooglePlayClient, first: String) {
+            self.client = client
+            self.token = first
         }
 
-        func urlSession(_ session: URLSession, task: URLSessionTask, didSendBodyData bytesSent: Int64,
-                        totalBytesSent: Int64, totalBytesExpectedToSend: Int64) {
-            guard totalBytesExpectedToSend > 0 else { return }
-            let decile = Int(totalBytesSent * 10 / totalBytesExpectedToSend)
-            let report = lock.withLock {
-                defer { lastDecile = max(lastDecile, decile) }
-                return decile > lastDecile
+        func current() async throws -> String {
+            if ContinuousClock.now - issued > .seconds(45 * 60) {
+                token = try await client.accessToken()
+                issued = .now
             }
-            guard report else { return }
-            let line = "  \(label): \(decile * 10)% (\(byteCount(totalBytesSent)))"
-            let log = log
-            Task { @MainActor in log(line) }
+            return token
         }
     }
 }
