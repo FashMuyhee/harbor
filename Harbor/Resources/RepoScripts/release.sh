@@ -247,6 +247,23 @@ else
   problem "eas-cli not logged in (eas login)"
 fi
 
+# With --non-interactive, EAS can only sign in to Apple (using the App Store
+# Connect key it keeps for the project) when it knows the team without asking.
+# Signed out, it skips syncing the App ID's capabilities with the entitlements,
+# so an entitlement added since the profile was made fails the archive.
+if has_platform ios; then
+  if [[ -z "${EXPO_APPLE_TEAM_ID:-}" ]]; then
+    EXPO_BIN=(npx --yes expo); [[ -x node_modules/.bin/expo ]] && EXPO_BIN=(node_modules/.bin/expo)
+    EXPO_APPLE_TEAM_ID="$("${EXPO_BIN[@]}" config --json --type public 2>/dev/null | jq -r '.ios.appleTeamId // empty' 2>/dev/null || true)"
+  fi
+  if [[ -n "${EXPO_APPLE_TEAM_ID:-}" ]]; then
+    export EXPO_APPLE_TEAM_ID EXPO_APPLE_TEAM_TYPE="${EXPO_APPLE_TEAM_TYPE:-COMPANY_OR_ORGANIZATION}"
+    ok "Apple team $EXPO_APPLE_TEAM_ID ($EXPO_APPLE_TEAM_TYPE), so EAS can sync capabilities"
+  else
+    log "! no Apple team ID (set ios.appleTeamId or EXPO_APPLE_TEAM_ID); EAS won't sync capabilities, so a new entitlement will fail the iOS archive"
+  fi
+fi
+
 # The stores reject a build number that isn't above the last one. Local is the
 # source of truth, but EAS remembers the last cloud build, so check against it.
 for p in "${PLATFORMS[@]}"; do

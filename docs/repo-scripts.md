@@ -108,6 +108,11 @@ if you still have one, so `app.version.json` is the only source.
   its Keychain for each job. Outside Harbor, export them yourself;
   `release.sh` also falls back to a Play key at `$HARBOR_PLAY_KEY_FILE`
   (default `google-service-account.json` in the repo root).
+- iOS builds export `EXPO_APPLE_TEAM_ID` (from `ios.appleTeamId` unless
+  already set) and `EXPO_APPLE_TEAM_TYPE` (default `COMPANY_OR_ORGANIZATION`).
+  Without them a `--non-interactive` build can't sign in to Apple, skips the
+  capability sync, and an entitlement added since the provisioning profile was
+  made fails the archive.
 
 ## package.json, .gitignore, .easignore
 
