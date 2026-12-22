@@ -514,7 +514,7 @@ struct OTATab: View {
         } header: {
             FormHeader(title: "Native check", systemImage: "cpu", subtitle: "Store build needed, or can it be an OTA?", tone: .warning)
         } footer: {
-            Text("Decided by Expo's native fingerprint, not by file names. Native: the app config (minus version numbers), files it uses (icons, splash, Firebase config), config plugins, native modules and their versions, React Native's version, package.json scripts and patches/. JS, assets and version bumps aren't.")
+            Text("Decided by Expo's native fingerprint, not by file names. Native: the app config (minus version numbers), files it uses (icons, splash, Firebase config), config plugins, native modules and their versions, React Native's version, package.json scripts and patches/ that touch native code. JS (patches to it included), assets and version bumps aren't.")
         }
     }
 

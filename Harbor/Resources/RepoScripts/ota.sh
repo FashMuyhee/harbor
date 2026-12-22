@@ -41,7 +41,8 @@
 # Each update is labelled <runtime>+ota.<n> (n = updates already on that channel
 # and runtime + 1) and its message is "<label> — <message>", which status.sh
 # parses. Logs go to stderr; the last stdout line is always `RESULT_JSON:{...}`.
-# Each update's `fingerprint` there is match, gitignore-only (the only change
+# Each update's `fingerprint` there is match (same native code; patches/ may
+# differ in JavaScript only), gitignore-only (the only change
 # since the store build is .gitignore, which Expo hashes but can't affect the
 # native build), mismatch (blocked), error, skipped or unchecked, and
 # `nativeChanges` lists what differs from the store build (as native-check.sh).
@@ -381,7 +382,7 @@ prepare_worktree() {
   fi
 }
 
-# install_deps <dir>: reinstall only when the lockfile changed since last time.
+# install_deps <dir>: reinstall only when the lockfile or patches/ changed since last time.
 install_deps() {
   if [[ "$DRY_RUN" == 1 ]]; then
     log "+ (cd ${1#"$ROOT"/} && install dependencies from the lockfile)"
@@ -404,7 +405,11 @@ check_fingerprint() {
   R_NATIVE[$i]="$(native_changes "$out/diff.json" "$(git rev-parse "v$rt^{commit}")" "$(git -C "$wt" rev-parse HEAD)")"
   case "$NC_VERDICT" in
     same)
-      ok "native fingerprint matches v$rt (${NC_HASH:0:12})"
+      if [[ -n "$NC_JS_PATCHES" ]]; then
+        ok "same native code as v$rt; these patches changed, but only in JavaScript the update carries: $(tr '\n' ' ' <<<"$NC_JS_PATCHES")"
+      else
+        ok "native fingerprint matches v$rt (${NC_HASH:0:12})"
+      fi
       R_FP[$i]=match
       return 0 ;;
     gitignore-only)

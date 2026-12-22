@@ -22,7 +22,8 @@
 # ship (detached, in .worktrees/check-*, cherry-picks applied, dependencies
 # installed), fingerprints it, and compares that with the store build's
 # fingerprint (tag v<version>; computed at the tag and cached when the tag
-# doesn't record it). verdict is same, gitignore-only (only .gitignore differs,
+# doesn't record it). verdict is same (same native code; patches/ may differ in
+# JavaScript only), gitignore-only (only .gitignore differs,
 # which Expo hashes but can't change the build), native, or error. `changes`
 # lists every fingerprint source that differs, labelled, with the commits that
 # changed it.
@@ -87,7 +88,7 @@ check() {
   shift 4
   wt="$ROOT/.worktrees/check-$name"
   src_commit="$(git rev-parse -q --verify "$src^{commit}" || true)"
-  NC_VERDICT=error NC_ERROR="" NC_HASH="" NC_BASE_HASH=""
+  NC_VERDICT=error NC_ERROR="" NC_HASH="" NC_BASE_HASH="" NC_JS_PATCHES=""
   mkdir -p "$TMP/$name"
   echo "── $target: $src against v$rt ──" >&2
   if [[ -z "$src_commit" ]]; then
@@ -104,7 +105,7 @@ check() {
     fi
   fi
   case "$NC_VERDICT" in
-    same) echo "✓ same native code as the v$rt store build" >&2 ;;
+    same) echo "✓ same native code as the v$rt store build${NC_JS_PATCHES:+ (JS-only patches changed)}" >&2 ;;
     gitignore-only) echo "✓ only .gitignore differs from the v$rt store build (not native)" >&2 ;;
     native) echo "✗ native changes since the v$rt store build: needs a store release" >&2 ;;
     *) echo "✗ $NC_ERROR" >&2 ;;

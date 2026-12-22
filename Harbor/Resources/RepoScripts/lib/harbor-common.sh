@@ -134,15 +134,19 @@ NATIVE_RE='^(package\.json|app\.config\.(ts|js)|app\.json|eas\.json|react-native
 # .gitignore). These helpers compare a checkout with the store build's tag.
 
 # harbor_install_deps <dir>: install <dir>'s dependencies with its lockfile,
-# skipped when the lockfile hasn't changed since the last install there.
+# skipped when neither the lockfile nor patches/ (applied by postinstall) has
+# changed since the last install there.
 harbor_install_deps() {
   local dir="$1" lock cmd sum stamp="$1/node_modules/.harbor-lockfile-sha"
   if [[ -f "$dir/yarn.lock" ]]; then lock=yarn.lock; cmd=(yarn install --frozen-lockfile)
   elif [[ -f "$dir/pnpm-lock.yaml" ]]; then lock=pnpm-lock.yaml; cmd=(pnpm install --frozen-lockfile)
   else lock=package-lock.json; cmd=(npm ci --no-audit --no-fund); fi
   sum="$(shasum "$dir/$lock" 2>/dev/null | cut -c1-40)"
+  if [[ -n "$sum" && -d "$dir/patches" ]]; then
+    sum="$sum-$(cd "$dir" && find patches -type f -name '*.patch' -exec shasum {} + | LC_ALL=C sort | shasum | cut -c1-40)"
+  fi
   if [[ -n "$sum" && -f "$stamp" && "$(cat "$stamp")" == "$sum" ]]; then
-    echo "dependencies up to date in ${dir##*/} ($lock unchanged)" >&2
+    echo "dependencies up to date in ${dir##*/} ($lock and patches unchanged)" >&2
     return 0
   fi
   echo "+ (cd ${dir#"$ROOT"/} && ${cmd[*]})" >&2
@@ -191,14 +195,52 @@ baseline_fingerprint() {
   cp "$cache" "$2"
 }
 
+# patch_is_js_only: reads a patch-package patch on stdin; succeeds when every
+# file it touches is JavaScript that only the app bundle uses, so an OTA carries
+# it. Native code, config plugins, build tooling, codegen specs (Native*.ts),
+# binary hunks and anything it can't read count as native.
+patch_is_js_only() {
+  awk '
+    function check(p) {
+      sub(/^[ab]\//, "", p)
+      seen = 1
+      if (p !~ /^node_modules\// || p !~ /\.(js|cjs|mjs|jsx|ts|cts|mts|tsx)(\.map)?$/) bad = 1
+      if (p ~ /(^|\/)node_modules\/(@expo|@react-native)\// || p ~ /(^|\/)node_modules\/expo-modules-autolinking\//) bad = 1
+      if (p ~ /\/(android|ios|apple|macos|tvos|visionos|windows|cpp|plugin|plugins|config-plugins|scripts|bin|cli|codegen)\//) bad = 1
+      if (p ~ /\/(app\.plugin|Native[^\/]*|[^\/]*NativeComponent[^\/]*|[^\/]*\.config)\.[^\/]*$/) bad = 1
+    }
+    /^diff --git / { if (NF != 4) bad = 1; else { check($3); check($4) } }
+    /^(GIT binary patch|Binary files )/ { bad = 1 }
+    END { exit (seen && !bad) ? 0 : 1 }'
+}
+
+# js_only_patches <since-commit> <commit>: prints the patches/ files that differ
+# between the commits; fails unless there are some and all are JS only. Both
+# versions of a changed patch are read, so dropping its native part counts too.
+js_only_patches() {
+  local files f ref
+  files="$(git -c core.quotePath=false diff --no-renames --name-only "$1" "$2" -- patches)" || return 1
+  [[ -n "$files" ]] || return 1
+  while IFS= read -r f; do
+    [[ "$f" == *.patch ]] || return 1
+    for ref in "$1" "$2"; do
+      git cat-file -e "$ref:$f" 2>/dev/null || continue
+      git show "$ref:$f" | patch_is_js_only || return 1
+    done
+  done <<<"$files"
+  echo "$files"
+}
+
 # native_compare <dir> <version> <outdir>: compares the checkout in <dir> with
-# the v<version> store build. Sets NC_VERDICT to same, gitignore-only (only
+# the v<version> store build. Sets NC_VERDICT to same (the same native code;
+# JS-only patches may differ, listed in NC_JS_PATCHES), gitignore-only (only
 # .gitignore differs; Expo hashes it to tell generated ios/ android/ from
 # committed ones, so it can't change the build), native, or error (with
-# NC_ERROR), plus NC_HASH and NC_BASE_HASH. Writes <outdir>/diff.json.
+# NC_ERROR), plus NC_HASH and NC_BASE_HASH. Writes <outdir>/diff.json, without
+# patches/ when only JS patches changed.
 native_compare() {
-  local dir="$1" rt="$2" out="$3" recorded
-  NC_VERDICT=error NC_ERROR="" NC_HASH="" NC_BASE_HASH=""
+  local dir="$1" rt="$2" out="$3" recorded patches='[.source, .addedSource, .removedSource, .beforeSource, .afterSource] | map(select(. != null)) | length > 0 and all(.type == "dir" and .filePath == "patches")'
+  NC_VERDICT=error NC_ERROR="" NC_HASH="" NC_BASE_HASH="" NC_JS_PATCHES=""
   echo '[]' >"$out/diff.json"
   fingerprint_of "$dir" "$out/current.json" || { NC_ERROR="couldn't compute the native fingerprint of ${dir#"$ROOT"/}"; return 1; }
   NC_HASH="$(jq -r .hash "$out/current.json")"
@@ -216,6 +258,13 @@ native_compare() {
     echo '[]' >"$out/diff.json"
     NC_VERDICT=native
     return 0
+  fi
+  if jq -e "any(.[]; $patches)" "$out/diff.json" >/dev/null 2>&1 &&
+     NC_JS_PATCHES="$(js_only_patches "v$rt^{commit}" "$(git -C "$dir" rev-parse HEAD)")"; then
+    jq "map(select($patches | not))" "$out/diff.json" >"$out/diff.tmp" && mv "$out/diff.tmp" "$out/diff.json"
+    if jq -e 'length == 0' "$out/diff.json" >/dev/null; then NC_VERDICT=same; return 0; fi
+  else
+    NC_JS_PATCHES=""
   fi
   if jq -e '[.[] | [.source, .addedSource, .removedSource, .beforeSource, .afterSource] | map(select(. != null))]
       | all(length > 0 and all(.type == "file" and ((.filePath // "") | test("(^|/)\\.gitignore$"))))' \
